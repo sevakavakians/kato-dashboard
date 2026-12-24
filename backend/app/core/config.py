@@ -6,12 +6,24 @@ from pydantic_settings import BaseSettings
 from pydantic import Field
 
 
+def _repository_version() -> str:
+    from pathlib import Path
+
+    for folder in Path(__file__).resolve().parents:
+        candidate = folder / "VERSION"
+        if candidate.is_file():
+            return candidate.read_text(encoding="utf-8").strip() or "dev"
+    return "dev"
+
+
 class Settings(BaseSettings):
     """Application settings"""
 
     # API Configuration
     app_name: str = "KATO Dashboard API"
-    app_version: str = "1.0.0"
+    # The release the image was built from (the Dockerfile sets APP_VERSION from its VERSION build
+    # argument); outside an image, the repository's VERSION file
+    app_version: str = Field(default_factory=lambda: _repository_version(), env="APP_VERSION")
     host: str = Field(default="0.0.0.0", env="HOST")
     port: int = Field(default=8080, env="PORT")
     log_level: str = Field(default="INFO", env="LOG_LEVEL")

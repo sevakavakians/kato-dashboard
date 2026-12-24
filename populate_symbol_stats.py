@@ -2,6 +2,13 @@
 """
 Populate symbol statistics in Redis from ClickHouse patterns.
 
+OBSOLETE: do not use with KATO 9.0. It writes {kb_id}:symbol:freq:<symbol> and
+{kb_id}:symbol:pmf:<symbol> keys, a layout neither KATO nor the dashboard reads:
+KATO keeps a node's symbol statistics in the hashes {kb_id}:symbols:freq and
+{kb_id}:symbols:pmf, with its global counters and the stats version beside
+them, and maintains them itself as it learns. To rebuild a node's Redis
+statistics from ClickHouse, use KATO's scripts/rehydrate_redis.py.
+
 This script calculates symbol frequency and pattern_member_frequency
 directly from ClickHouse patterns and writes them to Redis.
 

@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from app.services.kato_api import get_kato_client
 from app.services import analytics
 from app.services.session_manager import get_session_manager
+from app.core.config import get_settings
 from app.services.docker_stats import get_docker_stats_client
 from app.db.qdrant import (
     list_collections,
@@ -45,7 +46,7 @@ async def health_check():
     return {
         "status": "healthy",
         "service": "kato-dashboard",
-        "version": "1.0.0"
+        "version": get_settings().app_version
     }
 
 

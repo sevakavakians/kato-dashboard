@@ -5,6 +5,31 @@ All notable changes to the KATO Dashboard project will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Needs KATO 9.0 or later.
+
+### Fixed
+- **"Cleanup Expired" no longer zeroes KATO's session counts.** It deleted every `kato:session:*` key
+  without a TTL, which is KATO's active-session index. It now removes only what expired sessions leave
+  behind (their ids in the index and node pointers that name them).
+- **Sessions are listed with their real ids**, from KATO's session records; detail, STM and delete work on
+  them, and delete goes through KATO's `DELETE /sessions/{id}`. The session count read the wrong field of
+  `/sessions/count` (always 0), and session trends called a `GET /sessions` KATO does not serve.
+- **Erasing a node or a pattern goes through KATO** (clear-all; retire, purge and un-retire) and leaves
+  nothing behind. Deleting ClickHouse rows and some Redis keys left a node's metadata, retirements,
+  counters and caches, so learning a retired pattern again was refused.
+- **Emotives and metadata are read from ClickHouse `kato.patterns_metadata`**, where KATO keeps them;
+  they are read-only. **A frequency edit moves the node's totals with it**, so a later purge stays exact.
+- **Node ids are shown decoded**, pattern counts count names, retired patterns are flagged, and the error
+  rate, processor counts and request totals are labelled with what KATO 9.0 measures.
+- The backend reports its own version (it said 1.0.0).
+
+### Added
+- `backend/tests/live/`: tests against a KATO stack of their own (`DASHBOARD_TEST_*` variables; a KATO on
+  port 8000 is refused).
+- `KATO_SERVICE_NAME` (default `kato`).
+
 ## [0.1.7] - 2026-01-16
 
 ### Fixed

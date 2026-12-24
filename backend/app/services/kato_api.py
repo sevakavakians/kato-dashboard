@@ -90,7 +90,7 @@ class KatoAPIClient:
             return {'error': str(e)}
 
     async def get_cache_stats(self, use_cache: bool = False) -> Dict[str, Any]:
-        """Get Redis cache statistics from KATO"""
+        """Get KATO's cache statistics: its in-process caches and its monitor's health"""
         try:
             response = await self.client.get(f"{self.base_url}/cache/stats")
             response.raise_for_status()
