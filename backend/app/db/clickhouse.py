@@ -9,6 +9,7 @@ Key concepts:
 - patterns_data table: Stores pattern core data with kb_id partitioning
 - Uses ClickHouse HTTP API (port 8123) for queries
 """
+import json
 import logging
 from typing import Optional, List, Dict, Any
 import clickhouse_connect
@@ -225,6 +226,59 @@ async def get_all_pattern_names(kb_id: str, search: Optional[str] = None) -> Lis
     result = client.query(query, parameters=params)
 
     return [row[0] for row in result.result_rows]
+
+
+def _json_or(value: Any, default: Any) -> Any:
+    try:
+        parsed = json.loads(value) if isinstance(value, str) else value
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed is not None else default
+
+
+async def get_patterns_metadata(kb_id: str, pattern_names: List[str]) -> Dict[str, Dict[str, Any]]:
+    """
+    Emotives and metadata of patterns, as KATO reads them.
+
+    KATO keeps them in kato.patterns_metadata, a ReplacingMergeTree it reads
+    with argMax(column, version) GROUP BY name: the newest row of each pattern,
+    whether or not ClickHouse has merged the older ones away.
+
+    Returns:
+        {name: {'emotives': list, 'metadata': dict}} for the patterns that have a row
+    """
+    if not pattern_names:
+        return {}
+    client = await get_clickhouse_client()
+    found: Dict[str, Dict[str, Any]] = {}
+    for start in range(0, len(pattern_names), 5000):          # the names go into the statement text
+        rows = client.query(
+            "SELECT name, argMax(emotives, version), argMax(metadata, version) FROM kato.patterns_metadata "
+            "WHERE kb_id = %(kb_id)s AND name IN %(names)s GROUP BY name",
+            parameters={'kb_id': kb_id, 'names': list(pattern_names[start:start + 5000])}).result_rows
+        for name, emotives, metadata in rows:
+            found[name] = {'emotives': _json_or(emotives, []), 'metadata': _json_or(metadata, {})}
+    return found
+
+
+async def get_retired_names(kb_id: str, pattern_names: Optional[List[str]] = None) -> set:
+    """
+    The patterns of a node that KATO has retired (or retired and purged).
+
+    KATO records each retirement in kato.retired_patterns and reads its state
+    with argMax(state, version); 'active' means un-retired.
+    """
+    client = await get_clickhouse_client()
+    sql = ("SELECT name, argMax(state, version) AS state FROM kato.retired_patterns "
+           "WHERE kb_id = %(kb_id)s")
+    parameters: Dict[str, Any] = {'kb_id': kb_id}
+    if pattern_names is not None:
+        if not pattern_names:
+            return set()
+        sql += " AND name IN %(names)s"
+        parameters['names'] = list(pattern_names)
+    rows = client.query(sql + " GROUP BY name", parameters=parameters).result_rows
+    return {name for name, state in rows if state in ('retired', 'purged')}
 
 
 async def get_kb_ids() -> List[str]:

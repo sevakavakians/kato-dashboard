@@ -1165,20 +1165,21 @@ async def get_pattern_detail(kb_id: str, pattern_name: str):
 @router.put("/databases/patterns/{kb_id}/patterns/{pattern_name}")
 async def update_pattern(kb_id: str, pattern_name: str, request: Dict[str, Any]):
     """
-    Update pattern metadata in hybrid architecture (if not in read-only mode).
+    Update a pattern's frequency (if not in read-only mode).
 
-    Updates are applied to Redis only (frequency, emotives, metadata).
-    ClickHouse pattern data (pattern_data, length, token_count) is immutable.
+    The node's totals (total pattern frequency, its symbols' frequencies and
+    total symbol count) move with it, as that many more or fewer learns would.
+    Pattern data, emotives and metadata are read-only.
 
     Args:
         kb_id: Knowledge base identifier
         pattern_name: Pattern hash/name to update
         request: Dictionary with fields to update
             {
-                "frequency": int (optional),
-                "emotives": {...} (optional),
-                "metadata": {...} (optional)
+                "frequency": int (at least 1)
             }
+
+        Emotives and metadata are read-only.
 
     Returns:
         Updated pattern object with new metadata
@@ -1194,40 +1195,22 @@ async def update_pattern(kb_id: str, pattern_name: str, request: Dict[str, Any])
                 detail=f"Pattern {pattern_name} not found in {kb_id}"
             )
 
-        # Extract updates
-        updates = {}
-        if 'frequency' in request:
-            if not isinstance(request['frequency'], int) or request['frequency'] < 0:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Frequency must be a non-negative integer"
-                )
-            updates['frequency'] = request['frequency']
-
-        if 'emotives' in request:
-            if not isinstance(request['emotives'], dict):
-                raise HTTPException(
-                    status_code=400,
-                    detail="Emotives must be a dictionary"
-                )
-            updates['emotives'] = request['emotives']
-
-        if 'metadata' in request:
-            if not isinstance(request['metadata'], dict):
-                raise HTTPException(
-                    status_code=400,
-                    detail="Metadata must be a dictionary"
-                )
-            updates['metadata'] = request['metadata']
-
-        if not updates:
+        # Only the frequency can change; KATO accumulates emotives and metadata as it learns.
+        read_only = sorted(set(request) & {'emotives', 'metadata'})
+        if read_only:
             raise HTTPException(
                 status_code=400,
-                detail="No valid fields to update (frequency, emotives, metadata)"
+                detail=f"{', '.join(read_only)} cannot be edited: KATO accumulates them as it learns"
+            )
+        frequency = request.get('frequency')
+        if not isinstance(frequency, int) or isinstance(frequency, bool) or frequency < 1:
+            raise HTTPException(
+                status_code=400,
+                detail="frequency must be an integer of at least 1 (to remove a pattern, delete it)"
             )
 
-        # Perform update
-        success = await update_pattern_hybrid(kb_id, pattern_name, updates)
+        # Perform update: the node's totals move with the frequency
+        success = await update_pattern_hybrid(kb_id, pattern_name, {'frequency': frequency})
 
         if not success:
             raise HTTPException(

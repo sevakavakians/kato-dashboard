@@ -277,261 +277,84 @@ async def get_patterns_frequencies_batch(kb_id: str, pattern_names: List[str]) -
         return {name: 0 for name in pattern_names}
 
 
-async def check_patterns_metadata_existence_batch(kb_id: str, pattern_names: List[str]) -> Dict[str, Dict[str, bool]]:
+# Set a pattern's frequency and move the node's totals by the difference, as
+# that many more (or fewer) learns of the pattern would, in one atomic step.
+# Every learn adds 1 to total_pattern_frequencies, each of the pattern's
+# symbols' counts to symbols:freq and their sum to
+# total_symbols_in_patterns_frequencies; KATO's purge takes away
+# frequency * count again, so these must stay in step with the frequency.
+# KEYS: frequency, total_pattern_frequencies, total_symbols_in_patterns_frequencies,
+# symbols:freq, stats:version. ARGV: new frequency, stats version, total symbol
+# count, then symbol, count pairs. Returns the old frequency, or -1 when the
+# pattern has none (it is not learned on this node).
+_SET_FREQUENCY_SCRIPT = """
+local previous = tonumber(redis.call('GET', KEYS[1]) or '0')
+if previous == 0 then
+    return -1
+end
+local delta = tonumber(ARGV[1]) - previous
+if delta ~= 0 then
+    redis.call('SET', KEYS[1], ARGV[1])
+    redis.call('INCRBY', KEYS[2], delta)
+    redis.call('INCRBY', KEYS[3], delta * tonumber(ARGV[3]))
+    for i = 4, #ARGV, 2 do
+        redis.call('HINCRBY', KEYS[4], ARGV[i], delta * tonumber(ARGV[i + 1]))
+    end
+    redis.call('SET', KEYS[5], ARGV[2])
+end
+return previous
+"""
+
+
+async def set_pattern_frequency(kb_id: str, pattern_name: str, frequency: int,
+                                pattern_data: List[List[str]]) -> bool:
     """
-    Batch check existence of emotives and metadata for multiple patterns using Redis pipeline.
+    Set a learned pattern's frequency, keeping the node's statistics consistent.
 
-    Checks if the data is non-empty after parsing JSON, not just if the key exists.
-    KATO stores empty metadata as '{}' and empty emotives as '[]', so we need to
-    actually fetch and parse to determine if there's meaningful data.
-
-    Args:
-        kb_id: Knowledge base identifier
-        pattern_names: List of pattern hashes/names
-
-    Returns:
-        Dictionary mapping pattern_name -> {'has_emotives': bool, 'has_metadata': bool}
-    """
-    if not pattern_names:
-        return {}
-
-    client = await get_redis_client()
-
-    try:
-        import json
-
-        async with client.pipeline(transaction=False) as pipe:
-            for name in pattern_names:
-                pipe.get(f"{kb_id}:emotives:{name}")
-                pipe.get(f"{kb_id}:metadata:{name}")
-
-            results = await pipe.execute()
-
-        # Build dict mapping pattern_name -> existence flags
-        existence = {}
-        for i, name in enumerate(pattern_names):
-            emotives_raw = results[i * 2]      # Every even index
-            metadata_raw = results[i * 2 + 1]  # Every odd index
-
-            # Check if emotives is non-empty after parsing
-            has_emotives = False
-            if emotives_raw:
-                try:
-                    emotives = json.loads(emotives_raw)
-                    has_emotives = bool(emotives and len(emotives) > 0)
-                except json.JSONDecodeError:
-                    has_emotives = False
-
-            # Check if metadata is non-empty after parsing
-            has_metadata = False
-            if metadata_raw:
-                try:
-                    metadata = json.loads(metadata_raw)
-                    has_metadata = bool(metadata and len(metadata) > 0)
-                except json.JSONDecodeError:
-                    has_metadata = False
-
-            existence[name] = {
-                'has_emotives': has_emotives,
-                'has_metadata': has_metadata
-            }
-
-        return existence
-    except Exception as e:
-        logger.error(f"Failed to batch check metadata existence: {e}")
-        # Return empty dict on error
-        return {name: {'has_emotives': False, 'has_metadata': False} for name in pattern_names}
-
-
-async def get_pattern_emotives(kb_id: str, pattern_name: str) -> list[Dict[str, Any]]:
-    """
-    Get emotives list for a pattern from Redis.
-
-    KATO stores emotives as a JSON-encoded list of emotive dicts (rolling window).
-    Redis key format: {kb_id}:emotives:{pattern_name}
-    Value format: JSON string like '[{"joy": 0.9}, {"joy": 0.5}]'
+    The node's total pattern frequency, its symbols' frequencies and its total
+    symbol count move by the difference, as that many more or fewer learns of
+    the pattern would move them, and the stats version is bumped so KATO's
+    workers reload their symbol tables.
 
     Args:
         kb_id: Knowledge base identifier
         pattern_name: Pattern hash/name
+        frequency: New frequency, at least 1 (to remove a pattern, delete it)
+        pattern_data: The pattern's events, as stored (its symbols are counted from them)
 
     Returns:
-        List of emotive dicts (e.g., [{'joy': 0.9, 'confidence': 0.8}, {...}])
-        Empty list if not found
+        True if set, False if read-only, or if the pattern has no frequency on this node
     """
-    client = await get_redis_client()
+    import time
+    from collections import Counter
+    from itertools import chain
 
-    key = f"{kb_id}:emotives:{pattern_name}"
-
-    try:
-        emotives_raw = await client.get(key)
-
-        if not emotives_raw:
-            return []
-
-        # Deserialize JSON string to list
-        import json
-        emotives = json.loads(emotives_raw)
-
-        # Ensure it's a list
-        if not isinstance(emotives, list):
-            logger.warning(f"Emotives for {pattern_name} is not a list: {type(emotives)}")
-            return []
-
-        return emotives
-    except json.JSONDecodeError as e:
-        logger.error(f"Failed to parse emotives JSON for {pattern_name}: {e}")
-        return []
-    except Exception as e:
-        logger.error(f"Failed to get emotives for {pattern_name}: {e}")
-        return []
-
-
-async def get_pattern_metadata(kb_id: str, pattern_name: str) -> Dict[str, Any]:
-    """
-    Get metadata dict for a pattern from Redis.
-
-    KATO stores metadata as a JSON-encoded dict.
-    Redis key format: {kb_id}:metadata:{pattern_name}
-    Value format: JSON string like '{"key": "value", "tags": ["a", "b"]}'
-
-    Args:
-        kb_id: Knowledge base identifier
-        pattern_name: Pattern hash/name
-
-    Returns:
-        Dictionary of metadata fields
-        Empty dict if not found
-    """
-    client = await get_redis_client()
-
-    key = f"{kb_id}:metadata:{pattern_name}"
-
-    try:
-        metadata_raw = await client.get(key)
-
-        if not metadata_raw:
-            return {}
-
-        # Deserialize JSON string to dict
-        import json
-        metadata = json.loads(metadata_raw)
-
-        # Ensure it's a dict
-        if not isinstance(metadata, dict):
-            logger.warning(f"Metadata for {pattern_name} is not a dict: {type(metadata)}")
-            return {}
-
-        return metadata
-    except json.JSONDecodeError as e:
-        logger.error(f"Failed to parse metadata JSON for {pattern_name}: {e}")
-        return {}
-    except Exception as e:
-        logger.error(f"Failed to get metadata for {pattern_name}: {e}")
-        return {}
-
-
-async def set_pattern_frequency(kb_id: str, pattern_name: str, frequency: int) -> bool:
-    """
-    Set frequency for a pattern in Redis (if not in read-only mode).
-
-    Args:
-        kb_id: Knowledge base identifier
-        pattern_name: Pattern hash/name
-        frequency: New frequency value
-
-    Returns:
-        True if set successfully, False otherwise
-    """
     settings = get_settings()
     if settings.database_read_only:
         logger.warning("Redis is in read-only mode, set frequency rejected")
         return False
+    if not isinstance(frequency, int) or isinstance(frequency, bool) or frequency < 1:
+        raise ValueError("frequency must be an integer of at least 1; delete a pattern to remove it")
 
     client = await get_redis_client()
-
-    key = f"{kb_id}:frequency:{pattern_name}"
-
-    try:
-        await client.set(key, frequency)
-        logger.info(f"Set frequency for {pattern_name}: {frequency}")
-        return True
-    except Exception as e:
-        logger.error(f"Failed to set frequency for {pattern_name}: {e}")
+    name = pattern_name.removeprefix("PTRN|")
+    symbols = list(chain(*pattern_data))
+    counts = Counter(symbols)
+    args: List[Any] = [frequency, time.time_ns(), len(symbols)]
+    for symbol, count in counts.items():
+        args.extend([symbol, count])
+    previous = await client.eval(
+        _SET_FREQUENCY_SCRIPT, 5,
+        f"{kb_id}:frequency:{name}",
+        f"{kb_id}:global:total_pattern_frequencies",
+        f"{kb_id}:global:total_symbols_in_patterns_frequencies",
+        f"{kb_id}:symbols:freq",
+        f"{kb_id}:stats:version",
+        *args)
+    if int(previous) < 0:
+        logger.warning(f"{name} has no frequency on {kb_id}; not set")
         return False
-
-
-async def set_pattern_emotives(kb_id: str, pattern_name: str, emotives: list[Dict[str, Any]]) -> bool:
-    """
-    Set emotives list for a pattern in Redis (if not in read-only mode).
-
-    KATO stores emotives as a JSON-encoded list (rolling window of emotive dicts).
-    Redis key format: {kb_id}:emotives:{pattern_name}
-    Value format: JSON string like '[{"joy": 0.9}, {"joy": 0.5}]'
-
-    Args:
-        kb_id: Knowledge base identifier
-        pattern_name: Pattern hash/name
-        emotives: List of emotive dicts (e.g., [{'joy': 0.9, 'confidence': 0.8}, {...}])
-
-    Returns:
-        True if set successfully, False otherwise
-    """
-    settings = get_settings()
-    if settings.database_read_only:
-        logger.warning("Redis is in read-only mode, set emotives rejected")
-        return False
-
-    client = await get_redis_client()
-
-    key = f"{kb_id}:emotives:{pattern_name}"
-
-    try:
-        import json
-        # Store as JSON string (matching KATO's format)
-        await client.set(key, json.dumps(emotives))
-
-        logger.info(f"Set emotives for {pattern_name}: {len(emotives)} items")
-        return True
-    except Exception as e:
-        logger.error(f"Failed to set emotives for {pattern_name}: {e}")
-        return False
-
-
-async def set_pattern_metadata(kb_id: str, pattern_name: str, metadata: Dict[str, Any]) -> bool:
-    """
-    Set metadata dict for a pattern in Redis (if not in read-only mode).
-
-    KATO stores metadata as a JSON-encoded dict.
-    Redis key format: {kb_id}:metadata:{pattern_name}
-    Value format: JSON string like '{"key": "value", "tags": ["a", "b"]}'
-
-    Args:
-        kb_id: Knowledge base identifier
-        pattern_name: Pattern hash/name
-        metadata: Dictionary of metadata fields
-
-    Returns:
-        True if set successfully, False otherwise
-    """
-    settings = get_settings()
-    if settings.database_read_only:
-        logger.warning("Redis is in read-only mode, set metadata rejected")
-        return False
-
-    client = await get_redis_client()
-
-    key = f"{kb_id}:metadata:{pattern_name}"
-
-    try:
-        import json
-        # Store as JSON string (matching KATO's format)
-        await client.set(key, json.dumps(metadata))
-
-        logger.info(f"Set metadata for {pattern_name}: {len(metadata)} fields")
-        return True
-    except Exception as e:
-        logger.error(f"Failed to set metadata for {pattern_name}: {e}")
-        return False
+    logger.info(f"Set frequency for {name} on {kb_id}: {previous} -> {frequency}")
+    return True
 
 

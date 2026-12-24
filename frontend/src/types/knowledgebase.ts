@@ -10,6 +10,7 @@ export interface Pattern {
   }
   has_emotives?: boolean
   has_metadata?: boolean
+  retired?: boolean
   [key: string]: any
 }
 
