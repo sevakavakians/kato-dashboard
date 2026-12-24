@@ -1,79 +1,89 @@
 """
 Session Manager Service
 
-Provides session listing and management functionality by querying Redis directly.
-This bypasses the KATO API limitation where session listing is not available.
+Lists KATO's sessions by reading KATO's own session records in Redis (KATO has
+no endpoint that lists sessions), and changes them only through KATO's API.
+
+KATO keeps, under the prefix ``kato:session:``:
+
+- ``kato:session:<session_id>``: one JSON record per session (``session_id``
+  starts with ``session-``), with the session's TTL. Redis removes it when the
+  session expires.
+- ``kato:session:_active_index``: a set of the live session ids, with no TTL.
+  KATO's session counts (``/sessions/count``, ``/metrics``, ``/health``) read
+  it, so it must never be deleted.
+- ``kato:session:node:<node_id>:active``: the id of a node's latest session.
+
+A session that expired leaves its id in the index and may leave its node's
+pointer behind. ``cleanup_expired_session_keys`` removes exactly those; it
+never deletes a session record or the index.
 """
-import logging
 import json
-from typing import List, Dict, Any, Optional
+import logging
 from datetime import datetime, timezone
-import re
+from typing import Any, Dict, List, Optional
 
 from app.db.redis_client import get_redis_client
 
 logger = logging.getLogger("kato_dashboard.services.session_manager")
 
+PREFIX = "kato:session:"
+SESSION_PATTERN = f"{PREFIX}session-*"
+ACTIVE_INDEX = f"{PREFIX}_active_index"
+NODE_POINTER_PATTERN = f"{PREFIX}node:*:active"
+
+# Delete a node pointer only if it still names the stale session, as KATO does:
+# a newer session for the same node keeps its pointer.
+_DELETE_IF_EQUALS = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+
+def _session_from_record(record: Dict[str, Any], ttl: Optional[int]) -> Dict[str, Any]:
+    """The dashboard's view of one KATO session record."""
+    return {
+        "session_id": record.get("session_id"),
+        "node_id": record.get("node_id"),
+        "created_at": record.get("created_at"),
+        "last_active": record.get("last_accessed"),
+        "expires_at": record.get("expires_at"),
+        "ttl_seconds": record.get("ttl_seconds"),
+        "ttl_remaining": ttl if ttl is not None and ttl >= 0 else None,
+        "stm_length": len(record.get("stm") or []),
+        "access_count": record.get("access_count"),
+        "metadata": record.get("metadata") or {},
+        # KATO deletes a session's record when it expires, so a record that
+        # exists is a live session.
+        "status": "active",
+        "source": "redis",
+    }
+
 
 class SessionManager:
-    """Manages session data by querying Redis directly"""
+    """Reads KATO's session records from Redis; changes sessions through KATO's API."""
 
-    def __init__(self):
-        self.session_key_pattern = "kato:session:*"
-
-    async def _parse_session_data(self, key: str, raw_data: Any) -> Optional[Dict[str, Any]]:
-        """
-        Parse session data from Redis
-
-        Parses KATO session keys with format: kato:session:node:<node_name>:<status>
-
-        Args:
-            key: Redis key (e.g., "kato:session:node:test_node_123:active")
-            raw_data: Raw session data from Redis (typically a session ID string)
-
-        Returns:
-            Parsed session dict or None if invalid
-        """
-        try:
-            # Parse KATO session key format: kato:session:node:<node_name>:<status>
-            parts = key.split(":")
-
-            if len(parts) < 5 or parts[0] != "kato" or parts[1] != "session":
-                logger.warning(f"Unexpected key format: {key}")
-                return None
-
-            # Extract components
-            node_name = parts[3]  # The node name is the session identifier
-            status = parts[4] if len(parts) > 4 else "unknown"
-
-            # The value in Redis is the internal session reference
-            session_reference = str(raw_data) if raw_data else None
-
-            session_id = node_name
-
-            # Build standardized session object from Redis key metadata
-            # Note: Redis only stores a reference string, not full session data
-            session = {
-                "session_id": session_id,
-                "node_name": node_name,
-                "redis_key": key,
-                "status": status,
-                "session_reference": session_reference,
-                "source": "redis_key_only"
-            }
-
-            # Since we don't have timestamp data in the key,
-            # we'll mark these as unknown and let the UI handle it
-            # In a real implementation, KATO would provide this via its API
-            session["created_at"] = None
-            session["last_active"] = None
-            session["user_id"] = None
-
-            return session
-
-        except Exception as e:
-            logger.error(f"Failed to parse session data for key {key}: {e}")
+    async def _read_session(self, client, key: str) -> Optional[Dict[str, Any]]:
+        raw = await client.get(key)
+        if not raw:
             return None
+        try:
+            record = json.loads(raw)
+        except (TypeError, ValueError):
+            logger.warning(f"Session record {key} is not JSON")
+            return None
+        return _session_from_record(record, await client.ttl(key))
+
+    async def _all_sessions(self) -> List[Dict[str, Any]]:
+        client = await get_redis_client()
+        sessions = []
+        async for key in client.scan_iter(match=SESSION_PATTERN, count=1000):
+            session = await self._read_session(client, key)
+            if session:
+                sessions.append(session)
+        return sessions
 
     async def list_sessions(
         self,
@@ -83,81 +93,30 @@ class SessionManager:
         search: Optional[str] = None
     ) -> Dict[str, Any]:
         """
-        List all sessions from Redis with pagination and filtering
+        List KATO's sessions, most recently used first.
 
         Args:
             skip: Number of sessions to skip
             limit: Maximum number of sessions to return
-            status: Filter by status (active, idle, expired)
-            search: Search term for session_id or user_id
+            status: Only sessions with this status ("active" is the only one KATO keeps)
+            search: Only sessions whose session_id or node_id contains this text
 
         Returns:
             Dict with sessions list, total count, and pagination info
         """
         try:
-            client = await get_redis_client()
-            sessions = []
-
-            # Get all session keys
-            session_keys = []
-            async for key in client.scan_iter(match=self.session_key_pattern, count=1000):
-                session_keys.append(key)
-
-            logger.info(f"Found {len(session_keys)} session keys in Redis")
-
-            # Fetch session data for each key
-            for key in session_keys:
-                try:
-                    # Get key type
-                    key_type = await client.type(key)
-
-                    # Fetch data based on type
-                    if key_type == "string":
-                        raw_data = await client.get(key)
-                    elif key_type == "hash":
-                        raw_data = await client.hgetall(key)
-                    else:
-                        logger.warning(f"Unsupported key type {key_type} for {key}")
-                        continue
-
-                    # Parse session data
-                    session = await self._parse_session_data(key, raw_data)
-                    if session:
-                        sessions.append(session)
-
-                except Exception as e:
-                    logger.error(f"Failed to fetch session for key {key}: {e}")
-                    continue
-
-            # Apply filters
+            sessions = await self._all_sessions()
             if status:
                 sessions = [s for s in sessions if s.get("status") == status]
-
             if search:
-                search_lower = search.lower()
-                sessions = [
-                    s for s in sessions
-                    if search_lower in s.get("session_id", "").lower()
-                    or search_lower in str(s.get("user_id", "")).lower()
-                ]
-
-            # Sort by session_id (since we don't have timestamps)
-            # Sessions with no last_active get sorted to the end
-            sessions.sort(
-                key=lambda x: (
-                    x.get("last_active") is None,  # None values go last
-                    x.get("session_id", "")  # Then sort by session_id
-                )
-            )
-
-            # Get total before pagination
+                needle = search.lower()
+                sessions = [s for s in sessions
+                            if needle in (s.get("session_id") or "").lower()
+                            or needle in (s.get("node_id") or "").lower()]
+            sessions.sort(key=lambda s: (s.get("last_active") or "", s.get("session_id") or ""), reverse=True)
             total = len(sessions)
-
-            # Apply pagination
-            paginated_sessions = sessions[skip:skip + limit]
-
             return {
-                "sessions": paginated_sessions,
+                "sessions": sessions[skip:skip + limit],
                 "total": total,
                 "skip": skip,
                 "limit": limit,
@@ -165,309 +124,162 @@ class SessionManager:
                 "pages": (total + limit - 1) // limit if limit > 0 else 1,
                 "source": "redis"
             }
-
         except Exception as e:
             logger.error(f"Failed to list sessions: {e}")
-            return {
-                "sessions": [],
-                "total": 0,
-                "skip": skip,
-                "limit": limit,
-                "error": str(e)
-            }
+            return {"sessions": [], "total": 0, "skip": skip, "limit": limit, "error": str(e)}
 
     async def get_session_by_id(self, session_id: str) -> Optional[Dict[str, Any]]:
-        """
-        Get a specific session by ID from Redis
-
-        Args:
-            session_id: Session ID to retrieve
-
-        Returns:
-            Session dict or None if not found
-        """
+        """One KATO session record, or None if KATO holds no session with this id."""
         try:
             client = await get_redis_client()
-            key = f"session:{session_id}"
-
-            # Check if key exists
-            exists = await client.exists(key)
-            if not exists:
-                logger.warning(f"Session {session_id} not found in Redis")
-                return None
-
-            # Get key type
-            key_type = await client.type(key)
-
-            # Fetch data based on type
-            if key_type == "string":
-                raw_data = await client.get(key)
-            elif key_type == "hash":
-                raw_data = await client.hgetall(key)
-            else:
-                logger.warning(f"Unsupported key type {key_type} for {key}")
-                return None
-
-            # Parse session data
-            session = await self._parse_session_data(key, raw_data)
-
-            # Get TTL info
-            if session:
-                ttl = await client.ttl(key)
-                session["ttl"] = ttl if ttl >= 0 else None
-
-            return session
-
+            return await self._read_session(client, f"{PREFIX}{session_id}")
         except Exception as e:
             logger.error(f"Failed to get session {session_id}: {e}")
             return None
 
     async def delete_session(self, session_id: str) -> bool:
         """
-        Delete a session from Redis
+        Delete a session through KATO's API.
 
-        Args:
-            session_id: Session ID to delete
-
-        Returns:
-            True if deleted successfully, False otherwise
+        KATO's DELETE /sessions/{id} also removes the session's learn receipt,
+        its entry in the active index and its node's pointer; deleting the
+        Redis key alone would leave those behind.
         """
-        try:
-            from app.core.config import get_settings
-            settings = get_settings()
+        from app.core.config import get_settings
+        from app.services.kato_api import get_kato_client
 
-            if settings.database_read_only:
-                logger.warning("System is in read-only mode, delete rejected")
-                return False
-
-            client = await get_redis_client()
-            key = f"session:{session_id}"
-
-            # Delete the key
-            result = await client.delete(key)
-
-            if result > 0:
-                logger.info(f"Successfully deleted session {session_id}")
-                return True
-            else:
-                logger.warning(f"Session {session_id} not found for deletion")
-                return False
-
-        except Exception as e:
-            logger.error(f"Failed to delete session {session_id}: {e}")
+        if get_settings().database_read_only:
+            logger.warning("System is in read-only mode, delete rejected")
             return False
+        result = await get_kato_client().delete_session(session_id)
+        if "error" in result:
+            logger.warning(f"KATO did not delete session {session_id}: {result['error']}")
+            return False
+        return True
 
     async def bulk_delete_sessions(self, session_ids: List[str]) -> Dict[str, Any]:
-        """
-        Delete multiple sessions from Redis
+        """Delete several sessions through KATO's API."""
+        from app.core.config import get_settings
 
-        Args:
-            session_ids: List of session IDs to delete
-
-        Returns:
-            Dict with deletion results
-        """
-        try:
-            from app.core.config import get_settings
-            settings = get_settings()
-
-            if settings.database_read_only:
-                logger.warning("System is in read-only mode, bulk delete rejected")
-                return {
-                    "success": False,
-                    "deleted_count": 0,
-                    "error": "Read-only mode enabled"
-                }
-
-            client = await get_redis_client()
-            deleted_count = 0
-
-            for session_id in session_ids:
-                try:
-                    key = f"session:{session_id}"
-                    result = await client.delete(key)
-                    if result > 0:
-                        deleted_count += 1
-                except Exception as e:
-                    logger.error(f"Failed to delete session {session_id}: {e}")
-                    continue
-
-            return {
-                "success": True,
-                "deleted_count": deleted_count,
-                "requested_count": len(session_ids),
-                "failed_count": len(session_ids) - deleted_count
-            }
-
-        except Exception as e:
-            logger.error(f"Failed to bulk delete sessions: {e}")
-            return {
-                "success": False,
-                "deleted_count": 0,
-                "error": str(e)
-            }
+        if get_settings().database_read_only:
+            logger.warning("System is in read-only mode, bulk delete rejected")
+            return {"success": False, "deleted_count": 0, "error": "Read-only mode enabled"}
+        deleted = [session_id for session_id in session_ids if await self.delete_session(session_id)]
+        return {
+            "success": True,
+            "deleted_count": len(deleted),
+            "requested_count": len(session_ids),
+            "failed_count": len(session_ids) - len(deleted)
+        }
 
     async def get_session_count(self) -> int:
-        """
-        Get total count of sessions in Redis
-
-        Returns:
-            Total number of sessions
-        """
+        """The number of session records in Redis."""
         try:
             client = await get_redis_client()
             count = 0
-
-            async for _ in client.scan_iter(match=self.session_key_pattern, count=1000):
+            async for _ in client.scan_iter(match=SESSION_PATTERN, count=1000):
                 count += 1
-
             return count
-
         except Exception as e:
             logger.error(f"Failed to count sessions: {e}")
             return 0
 
+    async def _stale(self, client) -> Dict[str, List[str]]:
+        """Index entries and node pointers that name a session whose record is gone."""
+        stale_index = [session_id for session_id in await client.smembers(ACTIVE_INDEX)
+                       if not await client.exists(f"{PREFIX}{session_id}")]
+        stale_pointers = []
+        async for key in client.scan_iter(match=NODE_POINTER_PATTERN, count=1000):
+            target = await client.get(key)
+            if target and not await client.exists(f"{PREFIX}{target}"):
+                stale_pointers.append(key)
+        return {"index": stale_index, "pointers": stale_pointers}
+
     async def get_session_statistics(self) -> Dict[str, Any]:
-        """
-        Get aggregated session statistics
-
-        Returns:
-            Dict with session statistics
-        """
+        """Session records, the active index, and what an expired session left behind."""
         try:
-            # Get all sessions from Redis
-            result = await self.list_sessions(skip=0, limit=10000)
-            sessions = result.get("sessions", [])
-
-            # Calculate statistics from Redis keys
-            total = len(sessions)
-            active = len([s for s in sessions if s.get("status") == "active"])
-            idle = len([s for s in sessions if s.get("status") == "idle"])
-            expired = len([s for s in sessions if s.get("status") == "expired"])
-
+            client = await get_redis_client()
+            records = await self.get_session_count()
+            stale = await self._stale(client)
+            pointers = 0
+            async for _ in client.scan_iter(match=NODE_POINTER_PATTERN, count=1000):
+                pointers += 1
             return {
-                "redis_total": total,
-                "redis_active": active,
-                "redis_idle": idle,
-                "redis_expired": expired,
+                "redis_total": records,
+                "redis_active": records,
+                "active_index_size": await client.scard(ACTIVE_INDEX),
+                "stale_index_entries": len(stale["index"]),
+                "node_pointers": pointers,
+                "stale_node_pointers": len(stale["pointers"]),
                 "source": "redis_keys",
-                "note": "These are Redis session keys, which may include stale entries. Check KATO metrics for active session count.",
+                "note": ("redis_total counts KATO's session records. Stale index entries and node pointers name "
+                         "sessions that expired; 'Clean up' removes them."),
                 "timestamp": datetime.now(timezone.utc).isoformat()
             }
-
         except Exception as e:
             logger.error(f"Failed to get session statistics: {e}")
-            return {
-                "redis_total": 0,
-                "redis_active": 0,
-                "redis_idle": 0,
-                "redis_expired": 0,
-                "error": str(e)
-            }
+            return {"redis_total": 0, "redis_active": 0, "error": str(e)}
 
     async def get_redis_session_keys_diagnostic(self) -> Dict[str, Any]:
-        """
-        Get raw Redis session keys for diagnostic purposes
-
-        Returns:
-            Dict with Redis session keys and metadata
-        """
+        """Every key under kato:session:, with its kind, TTL and what it refers to."""
         try:
             client = await get_redis_client()
             keys = []
-
-            # Get all session keys with TTL info
-            async for key in client.scan_iter(match=self.session_key_pattern, count=1000):
-                try:
-                    ttl = await client.ttl(key)
-                    value = await client.get(key)
-
-                    # Parse key components
-                    parts = key.split(":")
-                    node_name = parts[3] if len(parts) > 3 else "unknown"
-                    status = parts[4] if len(parts) > 4 else "unknown"
-
-                    keys.append({
-                        "redis_key": key,
-                        "node_name": node_name,
-                        "status": status,
-                        "session_reference": value,
-                        "ttl_seconds": ttl if ttl >= 0 else None,
-                        "expires": ttl > 0
-                    })
-                except Exception as e:
-                    logger.error(f"Failed to get info for key {key}: {e}")
-                    continue
-
-            # Sort by TTL (expiring soon first)
-            keys.sort(key=lambda x: x.get("ttl_seconds") or float('inf'))
-
-            return {
-                "keys": keys,
-                "total": len(keys),
-                "source": "redis_diagnostic",
-                "timestamp": datetime.now(timezone.utc).isoformat()
-            }
-
+            async for key in client.scan_iter(match=f"{PREFIX}*", count=1000):
+                ttl = await client.ttl(key)
+                entry: Dict[str, Any] = {"redis_key": key, "ttl_seconds": ttl if ttl >= 0 else None,
+                                         "expires": ttl > 0}
+                if key == ACTIVE_INDEX:
+                    entry.update(kind="active_index", members=await client.scard(key))
+                elif key.startswith(f"{PREFIX}node:") and key.endswith(":active"):
+                    target = await client.get(key)
+                    entry.update(kind="node_pointer", node_id=key[len(f"{PREFIX}node:"):-len(":active")],
+                                 session_reference=target,
+                                 stale=bool(target) and not await client.exists(f"{PREFIX}{target}"))
+                elif key.startswith(f"{PREFIX}session-"):
+                    entry.update(kind="session", session_id=key[len(PREFIX):])
+                else:
+                    entry.update(kind="other")
+                keys.append(entry)
+            keys.sort(key=lambda k: k.get("ttl_seconds") if k.get("ttl_seconds") is not None else float("inf"))
+            return {"keys": keys, "total": len(keys), "source": "redis_diagnostic",
+                    "timestamp": datetime.now(timezone.utc).isoformat()}
         except Exception as e:
             logger.error(f"Failed to get Redis session keys: {e}")
-            return {
-                "keys": [],
-                "total": 0,
-                "error": str(e)
-            }
+            return {"keys": [], "total": 0, "error": str(e)}
 
     async def cleanup_expired_session_keys(self) -> Dict[str, Any]:
         """
-        Clean up expired session keys from Redis
+        Remove what expired sessions left behind: their ids in the active index
+        and node pointers that still name them.
 
-        Returns:
-            Dict with cleanup results
+        Session records expire on their own and are never deleted here, and
+        neither is the active index itself: KATO's session counts read it.
         """
         try:
             from app.core.config import get_settings
-            settings = get_settings()
 
-            if settings.database_read_only:
+            if get_settings().database_read_only:
                 logger.warning("System is in read-only mode, cleanup rejected")
-                return {
-                    "success": False,
-                    "cleaned_count": 0,
-                    "error": "Read-only mode enabled"
-                }
-
+                return {"success": False, "cleaned_count": 0, "error": "Read-only mode enabled"}
             client = await get_redis_client()
-            cleaned_count = 0
-
-            # Get all session keys
-            async for key in client.scan_iter(match=self.session_key_pattern, count=1000):
-                try:
-                    # Check if key has expired (TTL <= 0 means will expire or no expiry set)
-                    ttl = await client.ttl(key)
-
-                    # Delete keys with no TTL or negative TTL (expired but not removed)
-                    if ttl < 0:
-                        result = await client.delete(key)
-                        if result > 0:
-                            cleaned_count += 1
-                            logger.info(f"Cleaned up session key: {key}")
-                except Exception as e:
-                    logger.error(f"Failed to check/delete key {key}: {e}")
-                    continue
-
+            stale = await self._stale(client)
+            removed_index = await client.srem(ACTIVE_INDEX, *stale["index"]) if stale["index"] else 0
+            removed_pointers = 0
+            for key in stale["pointers"]:
+                target = await client.get(key)
+                if target and not await client.exists(f"{PREFIX}{target}"):
+                    removed_pointers += await client.eval(_DELETE_IF_EQUALS, 1, key, target)
             return {
                 "success": True,
-                "cleaned_count": cleaned_count,
+                "cleaned_count": removed_index + removed_pointers,
+                "stale_index_entries_removed": removed_index,
+                "stale_node_pointers_removed": removed_pointers,
                 "timestamp": datetime.now(timezone.utc).isoformat()
             }
-
         except Exception as e:
             logger.error(f"Failed to cleanup session keys: {e}")
-            return {
-                "success": False,
-                "cleaned_count": 0,
-                "error": str(e)
-            }
+            return {"success": False, "cleaned_count": 0, "error": str(e)}
 
 
 # Singleton instance

@@ -5,9 +5,9 @@ import { apiClient } from '../lib/api'
 
 interface SessionData {
   session_id: string
-  user_id?: string
+  node_id?: string
   created_at: string
-  last_active: string
+  last_active?: string
   status?: string
   [key: string]: any
 }
@@ -156,10 +156,10 @@ export default function SessionDetail() {
             <div className="bg-white dark:bg-gray-800 rounded-lg p-6 shadow">
               <div className="flex items-center gap-3 mb-2">
                 <User className="w-5 h-5 text-blue-600 dark:text-blue-400" />
-                <h3 className="text-sm font-medium text-gray-600 dark:text-gray-400">User ID</h3>
+                <h3 className="text-sm font-medium text-gray-600 dark:text-gray-400">Node ID</h3>
               </div>
-              <p className="text-xl font-semibold text-gray-900 dark:text-white">
-                {session?.user_id || <span className="text-gray-400">N/A</span>}
+              <p className="text-xl font-semibold text-gray-900 dark:text-white break-all">
+                {session?.node_id || <span className="text-gray-400">N/A</span>}
               </p>
             </div>
 
@@ -209,7 +209,7 @@ export default function SessionDetail() {
                   </span>
                 </div>
                 {session && Object.entries(session).map(([key, value]) => {
-                  if (['session_id', 'user_id', 'created_at', 'last_active', 'status'].includes(key)) {
+                  if (['session_id', 'node_id', 'created_at', 'last_active', 'status'].includes(key)) {
                     return null
                   }
                   return (

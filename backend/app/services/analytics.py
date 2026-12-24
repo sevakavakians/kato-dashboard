@@ -3,7 +3,7 @@ Analytics service for aggregating and computing system metrics
 """
 import logging
 from typing import Dict, Any, List, Optional
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from app.db.hybrid_patterns import get_processors_hybrid, get_patterns_hybrid
 from app.services.kato_api import get_kato_client
@@ -88,10 +88,9 @@ async def get_session_duration_trends(period_hours: int = 24) -> Dict[str, Any]:
         Dict with session duration trend data
     """
     try:
-        client = get_kato_client()
-
-        # Get current sessions
-        sessions_data = await client.list_sessions(skip=0, limit=1000)
+        # KATO has no endpoint that lists sessions: read its session records in Redis.
+        from app.services.session_manager import get_session_manager
+        sessions_data = await get_session_manager().list_sessions(skip=0, limit=100000)
         sessions = sessions_data.get('sessions', [])
 
         if not sessions:
@@ -102,17 +101,21 @@ async def get_session_duration_trends(period_hours: int = 24) -> Dict[str, Any]:
                 'sessions_by_hour': []
             }
 
-        # Calculate durations and group by hour
-        now = datetime.now()
+        # Calculate durations and group by hour. KATO writes its times in UTC.
+        now = datetime.now(timezone.utc)
         cutoff = now - timedelta(hours=period_hours)
+
+        def parse(value: str) -> datetime:
+            moment = datetime.fromisoformat(value)
+            return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
         durations = []
         sessions_by_hour = {}
 
         for session in sessions:
             try:
-                created_at = datetime.fromisoformat(session.get('created_at', ''))
-                last_active = datetime.fromisoformat(session.get('last_active', ''))
+                created_at = parse(session.get('created_at') or '')
+                last_active = parse(session.get('last_active') or '')
 
                 if created_at < cutoff:
                     continue

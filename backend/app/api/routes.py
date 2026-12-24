@@ -173,13 +173,18 @@ async def get_session_details(session_id: str):
     """
     Get session details
 
-    First tries KATO API, falls back to Redis if not available.
+    KATO's answer (GET /sessions/{id}), with what only its session record in
+    Redis holds: when the session was last used, its STM length and access
+    count. Falls back to the record alone when KATO cannot be reached.
     """
-    # Try KATO API first
     client = get_kato_client()
     result = await client.get_session(session_id)
 
     if 'error' not in result:
+        record = await get_session_manager().get_session_by_id(session_id)
+        if record:
+            for key in ("last_active", "status", "stm_length", "access_count", "ttl_remaining"):
+                result.setdefault(key, record.get(key))
         return result
 
     # Fallback to Redis

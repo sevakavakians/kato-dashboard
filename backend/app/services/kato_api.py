@@ -167,19 +167,6 @@ class KatoAPIClient:
             logger.error(f"Failed to get STM for session {session_id}: {e}")
             return {'error': str(e)}
 
-    async def list_sessions(self, skip: int = 0, limit: int = 50) -> Dict[str, Any]:
-        """List all active sessions with pagination"""
-        try:
-            response = await self.client.get(
-                f"{self.base_url}/sessions",
-                params={'skip': skip, 'limit': limit}
-            )
-            response.raise_for_status()
-            return response.json()
-        except Exception as e:
-            logger.error(f"Failed to list sessions: {e}")
-            return {'error': str(e), 'sessions': [], 'total': 0}
-
     async def delete_session(self, session_id: str) -> Dict[str, Any]:
         """Delete a session"""
         try:
