@@ -18,6 +18,8 @@ class Settings(BaseSettings):
 
     # KATO Service
     kato_api_url: str = Field(default="http://kato:8000", env="KATO_API_URL")
+    # KATO's SERVICE_NAME: the suffix of every kb_id, which the dashboard strips to find a node id
+    kato_service_name: str = Field(default="kato", env="KATO_SERVICE_NAME")
 
     # Database Connections (Read-Only)
     database_read_only: bool = Field(default=True, env="DATABASE_READ_ONLY")

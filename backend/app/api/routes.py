@@ -1269,7 +1269,7 @@ async def get_pattern_statistics_for_kb(kb_id: str):
 @router.delete("/databases/patterns/{kb_id}/patterns/{pattern_name}")
 async def delete_pattern_from_hybrid(kb_id: str, pattern_name: str):
     """
-    Delete pattern from both ClickHouse + Redis (if not in read-only mode).
+    Erase a pattern through KATO: retire, purge, un-retire (if not in read-only mode).
 
     Args:
         kb_id: Knowledge base identifier
@@ -1280,7 +1280,11 @@ async def delete_pattern_from_hybrid(kb_id: str, pattern_name: str):
     """
     try:
         from app.db.hybrid_patterns import delete_pattern_hybrid
-        success = await delete_pattern_hybrid(kb_id, pattern_name)
+        from app.services.kato_nodes import NodeIdUnknownError
+        try:
+            success = await delete_pattern_hybrid(kb_id, pattern_name)
+        except NodeIdUnknownError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
 
         if not success:
             raise HTTPException(
@@ -1346,9 +1350,10 @@ async def bulk_delete_patterns_from_hybrid(kb_id: str, request: Dict[str, Any]):
 @router.delete("/databases/patterns/{kb_id}")
 async def delete_knowledgebase_from_hybrid(kb_id: str):
     """
-    Delete entire knowledgebase (all patterns) from hybrid architecture (ClickHouse + Redis).
+    Erase an entire knowledgebase through KATO's clear-all.
 
-    This is a DESTRUCTIVE operation that removes ALL patterns for a kb_id.
+    This is a DESTRUCTIVE operation that removes ALL patterns for a kb_id, with
+    their metadata, retirements, Redis keys, event stream and vectors.
 
     Args:
         kb_id: Knowledge base identifier to delete
@@ -1374,7 +1379,7 @@ async def delete_knowledgebase_from_hybrid(kb_id: str):
             "kb_id": kb_id,
             "clickhouse_deleted": result['clickhouse_deleted'],
             "redis_keys_deleted": result['redis_keys_deleted'],
-            "message": f"Knowledgebase {kb_id} deleted successfully ({result['clickhouse_deleted']} patterns, {result['redis_keys_deleted']} Redis keys)"
+            "message": f"Knowledgebase {kb_id} cleared through KATO ({result['clickhouse_deleted']} patterns)"
         }
     except HTTPException:
         raise

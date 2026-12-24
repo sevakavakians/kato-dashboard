@@ -10,7 +10,6 @@ All operations maintain kb_id isolation for multi-processor support.
 import logging
 from typing import Optional, List, Dict, Any
 from app.db import clickhouse, redis_client
-from app.db.qdrant import delete_collection as delete_qdrant_collection
 from app.core.config import get_settings
 
 logger = logging.getLogger("kato_dashboard.db.hybrid_patterns")
@@ -375,20 +374,18 @@ async def delete_pattern_hybrid(kb_id: str, pattern_name: str) -> bool:
         return False
 
     try:
-        # Delete from ClickHouse
-        ch_success = await clickhouse.delete_pattern(kb_id, pattern_name)
-
-        # Delete from Redis
-        redis_success = await redis_client.delete_pattern_metadata(kb_id, pattern_name)
-
-        if ch_success and redis_success:
-            logger.info(f"Deleted pattern {pattern_name} from hybrid architecture")
-            return True
-        else:
-            logger.warning(f"Partial delete for {pattern_name}: CH={ch_success}, Redis={redis_success}")
+        # Through KATO: retire, purge, un-retire (see kato_nodes.erase_patterns).
+        from app.services.kato_nodes import erase_patterns
+        result = await erase_patterns(kb_id, [pattern_name])
+        if result["failed"]:
+            logger.warning(f"KATO did not erase {pattern_name}: {result['failed']}")
             return False
+        logger.info(f"Erased pattern {pattern_name} from {kb_id} through KATO")
+        return True
     except Exception as e:
         logger.error(f"Failed to delete pattern {pattern_name}: {e}")
+        if e.__class__.__name__ == "NodeIdUnknownError":
+            raise
         return False
 
 
@@ -416,17 +413,15 @@ async def bulk_delete_patterns_hybrid(kb_id: str, pattern_names: List[str]) -> D
         return {'clickhouse_deleted': 0, 'redis_keys_deleted': 0, 'total': 0}
 
     try:
-        # Delete from ClickHouse (returns count)
-        ch_deleted = await clickhouse.bulk_delete_patterns(kb_id, pattern_names)
-
-        # Delete from Redis (returns count of keys deleted)
-        redis_deleted = await redis_client.bulk_delete_pattern_metadata(kb_id, pattern_names)
-
-        logger.info(f"Bulk deleted {len(pattern_names)} patterns: CH={ch_deleted}, Redis={redis_deleted} keys")
-
+        # Through KATO: retire, purge, un-retire (see kato_nodes.erase_patterns).
+        from app.services.kato_nodes import erase_patterns
+        result = await erase_patterns(kb_id, pattern_names)
+        logger.info(f"Erased {len(result['purged'])} of {len(pattern_names)} patterns from {kb_id} through KATO")
         return {
-            'clickhouse_deleted': ch_deleted,
-            'redis_keys_deleted': redis_deleted,
+            'clickhouse_deleted': len(result['purged']),
+            'redis_keys_deleted': len(result['purged']),
+            'purged': result['purged'],
+            'failed': result['failed'],
             'total': len(pattern_names)
         }
     except Exception as e:
@@ -483,32 +478,26 @@ async def delete_knowledgebase_hybrid(kb_id: str) -> Dict[str, Any]:
 
     try:
         logger.info(f"Deleting entire knowledgebase: {kb_id}")
+        from app.services.kato_nodes import clear_node
 
-        # Delete all patterns from ClickHouse for this kb_id
-        ch_deleted = await clickhouse.delete_kb_id(kb_id)
-
-        # Delete all Redis keys for this kb_id (patterns, symbols, affinity)
-        redis_deleted = await redis_client.delete_kb_metadata(kb_id)
-
-        # Delete Qdrant vector collection for this kb_id (if it exists)
-        qdrant_collection = f"vectors_{kb_id}"
-        try:
-            qdrant_deleted = await delete_qdrant_collection(qdrant_collection)
-        except Exception as qe:
-            logger.warning(f"Failed to delete Qdrant collection {qdrant_collection}: {qe}")
-            qdrant_deleted = False
+        # KATO's clear-all erases the node's patterns, their metadata and its
+        # retirements in ClickHouse, every Redis key of the node and its event
+        # stream, and its Qdrant collection, and resets its caches and counters.
+        patterns_before = await clickhouse.get_pattern_count(kb_id)
+        await clear_node(kb_id)
 
         # Clear symbol cache so deleted KB doesn't reappear from stale cache
         from app.db.symbol_stats import _symbol_cache
         _symbol_cache.pop(kb_id, None)
 
-        logger.info(f"Deleted knowledgebase {kb_id}: CH={ch_deleted} patterns, Redis={redis_deleted} keys, Qdrant={qdrant_deleted}")
+        logger.info(f"Cleared knowledgebase {kb_id} through KATO ({patterns_before} patterns)")
 
         return {
-            'clickhouse_deleted': ch_deleted,
-            'redis_keys_deleted': redis_deleted,
-            'qdrant_deleted': qdrant_deleted,
-            'kb_id': kb_id
+            'clickhouse_deleted': patterns_before,
+            'redis_keys_deleted': None,
+            'qdrant_deleted': True,
+            'kb_id': kb_id,
+            'via': 'KATO clear-all'
         }
     except Exception as e:
         logger.error(f"Failed to delete knowledgebase {kb_id}: {e}")
