@@ -9,6 +9,7 @@ Key concepts:
 - patterns_data table: Stores pattern core data with kb_id partitioning
 - Uses ClickHouse HTTP API (port 8123) for queries
 """
+import json
 import logging
 from typing import Optional, List, Dict, Any
 import clickhouse_connect
@@ -227,6 +228,59 @@ async def get_all_pattern_names(kb_id: str, search: Optional[str] = None) -> Lis
     return [row[0] for row in result.result_rows]
 
 
+def _json_or(value: Any, default: Any) -> Any:
+    try:
+        parsed = json.loads(value) if isinstance(value, str) else value
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed is not None else default
+
+
+async def get_patterns_metadata(kb_id: str, pattern_names: List[str]) -> Dict[str, Dict[str, Any]]:
+    """
+    Emotives and metadata of patterns, as KATO reads them.
+
+    KATO keeps them in kato.patterns_metadata, a ReplacingMergeTree it reads
+    with argMax(column, version) GROUP BY name: the newest row of each pattern,
+    whether or not ClickHouse has merged the older ones away.
+
+    Returns:
+        {name: {'emotives': list, 'metadata': dict}} for the patterns that have a row
+    """
+    if not pattern_names:
+        return {}
+    client = await get_clickhouse_client()
+    found: Dict[str, Dict[str, Any]] = {}
+    for start in range(0, len(pattern_names), 5000):          # the names go into the statement text
+        rows = client.query(
+            "SELECT name, argMax(emotives, version), argMax(metadata, version) FROM kato.patterns_metadata "
+            "WHERE kb_id = %(kb_id)s AND name IN %(names)s GROUP BY name",
+            parameters={'kb_id': kb_id, 'names': list(pattern_names[start:start + 5000])}).result_rows
+        for name, emotives, metadata in rows:
+            found[name] = {'emotives': _json_or(emotives, []), 'metadata': _json_or(metadata, {})}
+    return found
+
+
+async def get_retired_names(kb_id: str, pattern_names: Optional[List[str]] = None) -> set:
+    """
+    The patterns of a node that KATO has retired (or retired and purged).
+
+    KATO records each retirement in kato.retired_patterns and reads its state
+    with argMax(state, version); 'active' means un-retired.
+    """
+    client = await get_clickhouse_client()
+    sql = ("SELECT name, argMax(state, version) AS state FROM kato.retired_patterns "
+           "WHERE kb_id = %(kb_id)s")
+    parameters: Dict[str, Any] = {'kb_id': kb_id}
+    if pattern_names is not None:
+        if not pattern_names:
+            return set()
+        sql += " AND name IN %(names)s"
+        parameters['names'] = list(pattern_names)
+    rows = client.query(sql + " GROUP BY name", parameters=parameters).result_rows
+    return {name for name, state in rows if state in ('retired', 'purged')}
+
+
 async def get_kb_ids() -> List[str]:
     """
     Get list of all kb_ids (processors) in ClickHouse.
@@ -261,7 +315,8 @@ async def get_pattern_count(kb_id: str, search: Optional[str] = None) -> int:
         search_clause = "AND name ILIKE %(search)s"
         params['search'] = f"%{search}%"
 
-    query = f"SELECT COUNT(*) FROM kato.patterns_data WHERE kb_id = %(kb_id)s {search_clause}"
+    # A pattern can have more than one row until ClickHouse merges them; KATO counts names (uniqExact).
+    query = f"SELECT uniqExact(name) FROM kato.patterns_data WHERE kb_id = %(kb_id)s {search_clause}"
     result = client.query(query, parameters=params)
 
     return result.result_rows[0][0]
@@ -286,7 +341,7 @@ async def get_pattern_statistics(kb_id: str) -> Dict[str, Any]:
 
     query = """
     SELECT
-        COUNT(*) as total,
+        uniqExact(name) as total,
         AVG(length) as avg_length,
         MIN(length) as min_length,
         MAX(length) as max_length,
@@ -318,114 +373,6 @@ async def get_pattern_statistics(kb_id: str) -> Dict[str, Any]:
     }
 
 
-async def delete_pattern(kb_id: str, pattern_name: str) -> bool:
-    """
-    Delete a pattern from ClickHouse (if not in read-only mode).
-
-    Args:
-        kb_id: Knowledge base identifier
-        pattern_name: Pattern hash/name to delete
-
-    Returns:
-        True if deleted, False otherwise
-
-    Note: Check read-only mode before calling this function
-    """
-    from app.core.config import get_settings
-    settings = get_settings()
-
-    if settings.database_read_only:
-        logger.warning("ClickHouse is in read-only mode, delete rejected")
-        return False
-
-    client = await get_clickhouse_client()
-
-    try:
-        query = "ALTER TABLE kato.patterns_data DELETE WHERE kb_id = %(kb_id)s AND name = %(name)s"
-        client.command(query, parameters={'kb_id': kb_id, 'name': pattern_name})
-        logger.info(f"Deleted pattern {pattern_name} from ClickHouse")
-        return True
-    except Exception as e:
-        logger.error(f"Failed to delete pattern {pattern_name}: {e}")
-        return False
-
-
-async def bulk_delete_patterns(kb_id: str, pattern_names: List[str]) -> int:
-    """
-    Bulk delete patterns from ClickHouse (if not in read-only mode).
-
-    Args:
-        kb_id: Knowledge base identifier
-        pattern_names: List of pattern hashes/names to delete
-
-    Returns:
-        Number of patterns deleted (estimated, ClickHouse doesn't return count)
-
-    Note: Check read-only mode before calling this function
-    """
-    from app.core.config import get_settings
-    settings = get_settings()
-
-    if settings.database_read_only:
-        logger.warning("ClickHouse is in read-only mode, bulk delete rejected")
-        return 0
-
-    if not pattern_names:
-        return 0
-
-    client = await get_clickhouse_client()
-
-    try:
-        # Build IN clause for bulk delete
-        names_list = "', '".join(pattern_names)
-        query = f"ALTER TABLE kato.patterns_data DELETE WHERE kb_id = '{kb_id}' AND name IN ('{names_list}')"
-
-        client.command(query)
-        logger.info(f"Bulk deleted {len(pattern_names)} patterns from ClickHouse for {kb_id}")
-        return len(pattern_names)
-    except Exception as e:
-        logger.error(f"Failed to bulk delete patterns: {e}")
-        return 0
-
-
-async def delete_kb_id(kb_id: str) -> int:
-    """
-    Delete ALL patterns for a kb_id from ClickHouse (if not in read-only mode).
-
-    This is a destructive operation that removes an entire knowledgebase.
-
-    Args:
-        kb_id: Knowledge base identifier to delete
-
-    Returns:
-        Estimated number of patterns deleted (count before deletion)
-
-    Note: Check read-only mode before calling this function
-    """
-    from app.core.config import get_settings
-    settings = get_settings()
-
-    if settings.database_read_only:
-        logger.warning("ClickHouse is in read-only mode, kb_id delete rejected")
-        return 0
-
-    client = await get_clickhouse_client()
-
-    try:
-        # Get count before deletion for reporting
-        count = await get_pattern_count(kb_id)
-
-        # Delete all patterns for this kb_id
-        query = f"ALTER TABLE kato.patterns_data DELETE WHERE kb_id = '{kb_id}'"
-        client.command(query)
-
-        logger.info(f"Deleted entire kb_id {kb_id} from ClickHouse ({count} patterns)")
-        return count
-    except Exception as e:
-        logger.error(f"Failed to delete kb_id {kb_id}: {e}")
-        return 0
-
-
 async def health_check() -> Dict[str, Any]:
     """
     Check ClickHouse connection health.
@@ -438,7 +385,7 @@ async def health_check() -> Dict[str, Any]:
         start = time.time()
 
         client = await get_clickhouse_client()
-        total_patterns = client.command('SELECT COUNT(*) FROM kato.patterns_data')
+        total_patterns = client.command('SELECT uniqExact(kb_id, name) FROM kato.patterns_data')
 
         latency = (time.time() - start) * 1000
 

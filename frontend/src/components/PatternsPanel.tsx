@@ -292,6 +292,14 @@ export default function PatternsPanel({ kbId }: PatternsPanelProps) {
                             {getPatternIdentifier(pattern)}
                           </div>
                           <div className="flex items-center gap-1 flex-shrink-0">
+                            {pattern.retired && (
+                              <span
+                                className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800"
+                                title="Retired: kept, but left out of every prediction"
+                              >
+                                R
+                              </span>
+                            )}
                             {pattern.has_emotives && (
                               <span
                                 className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-blue-100 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800"

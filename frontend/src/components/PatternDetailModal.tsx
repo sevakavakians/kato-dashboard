@@ -15,8 +15,6 @@ export default function PatternDetailModal({ pattern, onClose, onDelete, process
   const queryClient = useQueryClient()
   const [isEditing, setIsEditing] = useState(false)
   const [editedFrequency, setEditedFrequency] = useState<string>('')
-  const [editedEmotives, setEditedEmotives] = useState<string>('')
-  const [editedMetadata, setEditedMetadata] = useState<string>('')
 
   const { data: fullPattern, isLoading, error, refetch } = useQuery({
     queryKey: ['hybridPatternDetail', processorId, pattern.name],
@@ -26,7 +24,7 @@ export default function PatternDetailModal({ pattern, onClose, onDelete, process
   const displayPattern = fullPattern || pattern
 
   const updateMutation = useMutation({
-    mutationFn: async (updates: { frequency?: number; emotives?: any; metadata?: any }) => {
+    mutationFn: async (updates: { frequency: number }) => {
       return await apiClient.updateHybridPattern(processorId, pattern.name, updates)
     },
     onSuccess: () => {
@@ -42,8 +40,6 @@ export default function PatternDetailModal({ pattern, onClose, onDelete, process
 
   const handleStartEdit = () => {
     setEditedFrequency(displayPattern.frequency?.toString() || '0')
-    setEditedEmotives(JSON.stringify(displayPattern.emotives || {}, null, 2))
-    setEditedMetadata(JSON.stringify(displayPattern.metadata || {}, null, 2))
     setIsEditing(true)
   }
 
@@ -54,34 +50,12 @@ export default function PatternDetailModal({ pattern, onClose, onDelete, process
   const handleSave = () => {
     try {
       const frequency = parseInt(editedFrequency, 10)
-      if (isNaN(frequency) || frequency < 0) {
-        alert('Frequency must be a non-negative integer')
+      if (isNaN(frequency) || frequency < 1) {
+        alert('Frequency must be an integer of at least 1 (to remove a pattern, delete it)')
         return
       }
 
-      let emotives: any = {}
-      try {
-        emotives = JSON.parse(editedEmotives)
-        if (typeof emotives !== 'object' || Array.isArray(emotives)) {
-          throw new Error('Emotives must be an object')
-        }
-      } catch (e) {
-        alert('Invalid emotives JSON format')
-        return
-      }
-
-      let metadata: any = {}
-      try {
-        metadata = JSON.parse(editedMetadata)
-        if (typeof metadata !== 'object' || Array.isArray(metadata)) {
-          throw new Error('Metadata must be an object')
-        }
-      } catch (e) {
-        alert('Invalid metadata JSON format')
-        return
-      }
-
-      updateMutation.mutate({ frequency, emotives, metadata })
+      updateMutation.mutate({ frequency })
     } catch (error: any) {
       alert(`Validation error: ${error.message}`)
     }
@@ -195,7 +169,7 @@ export default function PatternDetailModal({ pattern, onClose, onDelete, process
                 {isEditing ? (
                   <input
                     type="number"
-                    min="0"
+                    min="1"
                     value={editedFrequency}
                     onChange={(e) => setEditedFrequency(e.target.value)}
                     className="w-full bg-blue-50 dark:bg-blue-900/20 rounded-lg p-3 text-2xl font-bold text-blue-600 dark:text-blue-400 border-2 border-blue-300 dark:border-blue-700 focus:outline-none focus:border-blue-500"
@@ -223,61 +197,47 @@ export default function PatternDetailModal({ pattern, onClose, onDelete, process
               )}
             </div>
 
-            {/* Emotives */}
+            {/* Emotives: read-only, as KATO accumulates them */}
             <div>
               <label className="block text-sm font-medium text-gray-600 dark:text-gray-400 mb-1">
-                Emotives {isEditing && <span className="text-xs text-blue-500">(editable JSON)</span>}
+                Emotives <span className="text-xs text-gray-500">(read-only: KATO accumulates them as it learns)</span>
               </label>
-              {isEditing ? (
-                <textarea
-                  value={editedEmotives}
-                  onChange={(e) => setEditedEmotives(e.target.value)}
-                  rows={6}
-                  className="w-full bg-gray-50 dark:bg-gray-900 rounded-lg p-3 text-xs text-gray-900 dark:text-white font-mono border-2 border-blue-300 dark:border-blue-700 focus:outline-none focus:border-blue-500"
-                  placeholder='{"emotion_name": [0.5, 0.6]}'
-                />
-              ) : (
-                <div className="bg-gray-50 dark:bg-gray-900 rounded-lg p-3">
-                  {displayPattern.emotives && Object.keys(displayPattern.emotives).length > 0 ? (
-                    <pre className="text-xs text-gray-900 dark:text-white overflow-auto">
-                      {JSON.stringify(displayPattern.emotives, null, 2)}
-                    </pre>
-                  ) : (
-                    <p className="text-sm text-gray-500 dark:text-gray-400 italic">
-                      No emotives set
-                    </p>
-                  )}
-                </div>
-              )}
+              <div className="bg-gray-50 dark:bg-gray-900 rounded-lg p-3">
+                {displayPattern.emotives && Object.keys(displayPattern.emotives).length > 0 ? (
+                  <pre className="text-xs text-gray-900 dark:text-white overflow-auto">
+                    {JSON.stringify(displayPattern.emotives, null, 2)}
+                  </pre>
+                ) : (
+                  <p className="text-sm text-gray-500 dark:text-gray-400 italic">
+                    No emotives
+                  </p>
+                )}
+              </div>
             </div>
 
-            {/* Metadata */}
+            {/* Metadata: read-only, as KATO accumulates it */}
             <div>
               <label className="block text-sm font-medium text-gray-600 dark:text-gray-400 mb-1">
-                Metadata {isEditing && <span className="text-xs text-blue-500">(editable JSON)</span>}
+                Metadata <span className="text-xs text-gray-500">(read-only: KATO accumulates it as it learns)</span>
               </label>
-              {isEditing ? (
-                <textarea
-                  value={editedMetadata}
-                  onChange={(e) => setEditedMetadata(e.target.value)}
-                  rows={8}
-                  className="w-full bg-gray-50 dark:bg-gray-900 rounded-lg p-3 text-xs text-gray-900 dark:text-white font-mono border-2 border-blue-300 dark:border-blue-700 focus:outline-none focus:border-blue-500"
-                  placeholder='{"key": "value"}'
-                />
-              ) : (
-                <div className="bg-gray-50 dark:bg-gray-900 rounded-lg p-3 max-h-64 overflow-y-auto">
-                  {displayPattern.metadata && Object.keys(displayPattern.metadata).length > 0 ? (
-                    <pre className="text-xs text-gray-900 dark:text-white">
-                      {JSON.stringify(displayPattern.metadata, null, 2)}
-                    </pre>
-                  ) : (
-                    <p className="text-sm text-gray-500 dark:text-gray-400 italic">
-                      No metadata set
-                    </p>
-                  )}
-                </div>
-              )}
+              <div className="bg-gray-50 dark:bg-gray-900 rounded-lg p-3 max-h-64 overflow-y-auto">
+                {displayPattern.metadata && Object.keys(displayPattern.metadata).length > 0 ? (
+                  <pre className="text-xs text-gray-900 dark:text-white">
+                    {JSON.stringify(displayPattern.metadata, null, 2)}
+                  </pre>
+                ) : (
+                  <p className="text-sm text-gray-500 dark:text-gray-400 italic">
+                    No metadata
+                  </p>
+                )}
+              </div>
             </div>
+
+            {displayPattern.retired && (
+              <p className="text-sm text-amber-700 dark:text-amber-400">
+                Retired: KATO keeps this pattern but leaves it out of every prediction.
+              </p>
+            )}
           </div>
         )}
 

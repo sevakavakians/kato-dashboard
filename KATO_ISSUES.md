@@ -5,6 +5,13 @@
 
 This document tracks issues found in the KATO service and their current implementation status.
 
+> **On KATO 9.0.0** (checked on 23 Dec 2026 against the released image), what follows is history:
+> - Issue #1: `/metrics` reports CPU, memory and disk in `resources` (`cpu_percent` is the highest among
+>   KATO's workers).
+> - Issue #3: KATO still has no endpoint that lists sessions. The dashboard reads KATO's own session records
+>   in Redis (`kato:session:session-*`) and deletes sessions through KATO's `DELETE /sessions/{id}`.
+> - Issue #4: `/metrics` reports each store's operations, errors and latency (p50, p95) in `databases`.
+
 ---
 
 ## ⚠️ Issue #1: System Resource Metrics - **MOSTLY FIXED**

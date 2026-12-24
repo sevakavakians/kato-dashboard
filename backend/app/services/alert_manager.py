@@ -106,15 +106,19 @@ class AlertManager:
     def _check_error_rate_threshold(self, metrics: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Check if error rate exceeds threshold"""
         try:
+            # KATO's error_rate is the share of server errors (5xx) over its last
+            # error_rate_window_seconds (300); error_rate_total covers all time.
             performance = metrics.get("performance", {})
             error_rate = performance.get("error_rate", 0)
+            window = performance.get("error_rate_window_seconds", 300)
             threshold = self._settings.alert_error_rate_threshold
 
             if error_rate > threshold:
                 return {
                     "level": "warning" if error_rate < 0.10 else "error",
                     "type": "high_error_rate",
-                    "message": f"High error rate: {error_rate*100:.1f}%",
+                    "message": f"High error rate: {error_rate*100:.1f}% of requests failed with a server error "
+                               f"in the last {window // 60} min",
                     "value": round(error_rate, 4),
                     "threshold": threshold
                 }

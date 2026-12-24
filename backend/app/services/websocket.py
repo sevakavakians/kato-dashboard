@@ -145,10 +145,11 @@ class ConnectionManager:
         """Get session summary for broadcasts"""
         try:
             client = get_kato_client()
-            count = await client.get_session_count()
+            count = await client.get_session_count()        # {"active_session_count": N}
+            metrics = await client.get_metrics()            # sessions.total_created: created since counters_since
             return {
-                "active_count": count.get("active_sessions", 0),
-                "total_count": count.get("total_sessions", 0),
+                "active_count": count.get("active_session_count", 0),
+                "total_count": (metrics.get("sessions") or {}).get("total_created", 0),
             }
         except Exception as e:
             logger.error(f"Failed to get session summary: {e}")

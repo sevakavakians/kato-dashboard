@@ -10,8 +10,8 @@ All operations maintain kb_id isolation for multi-processor support.
 import logging
 from typing import Optional, List, Dict, Any
 from app.db import clickhouse, redis_client
-from app.db.qdrant import delete_collection as delete_qdrant_collection
 from app.core.config import get_settings
+from app.services.kato_nodes import display_name
 
 logger = logging.getLogger("kato_dashboard.db.hybrid_patterns")
 
@@ -69,10 +69,11 @@ async def get_patterns_hybrid(
     pattern_names = [p['name'] for p in patterns_ch]
     frequencies = await redis_client.get_patterns_frequencies_batch(kb_id, pattern_names)
 
-    # Optionally check metadata existence for list indicators
+    # Optionally check metadata existence for list indicators (from ClickHouse, where KATO keeps them)
     metadata_flags = {}
     if include_metadata_flags:
-        metadata_flags = await redis_client.check_patterns_metadata_existence_batch(kb_id, pattern_names)
+        metadata_flags = await _metadata_flags(kb_id, pattern_names)
+    retired = await clickhouse.get_retired_names(kb_id, pattern_names)
 
     # Combine ClickHouse + Redis data
     patterns = []
@@ -94,7 +95,8 @@ async def get_patterns_hybrid(
             'updated_at': p['updated_at'].isoformat() if p['updated_at'] else None,
             # Metadata (NOT fetched in list view for performance)
             'emotives': {},
-            'metadata': {}
+            'metadata': {},
+            'retired': p['name'] in retired
         }
 
         # Add metadata existence flags if requested
@@ -171,10 +173,11 @@ async def _get_patterns_sorted_by_frequency(
 
     logger.info(f"Sorted and paginated to {len(page_names)} patterns, fetching full data...")
 
-    # Optionally check metadata existence for list indicators
+    # Optionally check metadata existence for list indicators (from ClickHouse, where KATO keeps them)
     metadata_flags = {}
     if include_metadata_flags:
-        metadata_flags = await redis_client.check_patterns_metadata_existence_batch(kb_id, page_names)
+        metadata_flags = await _metadata_flags(kb_id, page_names)
+    retired = await clickhouse.get_retired_names(kb_id, page_names)
 
     # Step 5: Fetch full pattern data for page from ClickHouse
     patterns = []
@@ -196,7 +199,8 @@ async def _get_patterns_sorted_by_frequency(
                 'created_at': p['created_at'].isoformat() if p['created_at'] else None,
                 'updated_at': p['updated_at'].isoformat() if p['updated_at'] else None,
                 'emotives': {},
-                'metadata': {}
+                'metadata': {},
+                'retired': p['name'] in retired
             }
 
             # Add metadata existence flags if requested
@@ -236,10 +240,12 @@ async def get_pattern_by_id_hybrid(kb_id: str, pattern_name: str) -> Optional[Di
     if not p:
         return None
 
-    # Get metadata from Redis
+    # Frequency from Redis; emotives and metadata from ClickHouse kato.patterns_metadata, as KATO reads them
     frequency = await redis_client.get_pattern_frequency(kb_id, pattern_name)
-    emotives = await redis_client.get_pattern_emotives(kb_id, pattern_name)
-    metadata = await redis_client.get_pattern_metadata(kb_id, pattern_name)
+    fields = (await clickhouse.get_patterns_metadata(kb_id, [pattern_name])).get(pattern_name, {})
+    emotives = fields.get('emotives', [])
+    metadata = fields.get('metadata', {})
+    retired = pattern_name in await clickhouse.get_retired_names(kb_id, [pattern_name])
 
     return {
         '_id': p['name'],
@@ -251,6 +257,7 @@ async def get_pattern_by_id_hybrid(kb_id: str, pattern_name: str) -> Optional[Di
         'frequency': frequency,
         'emotives': emotives,
         'metadata': metadata,
+        'retired': retired,
         'minhash_sig': p['minhash_sig'],
         'lsh_bands': p['lsh_bands'],
         'first_token': p['first_token'],
@@ -288,6 +295,7 @@ async def get_processors_hybrid() -> List[Dict[str, Any]]:
             processors.append({
                 'processor_id': kb_id,
                 'kb_id': kb_id,
+                'node_id': display_name(kb_id),
                 'patterns_count': count,
                 'statistics': stats
             })
@@ -311,9 +319,11 @@ async def update_pattern_hybrid(
     updates: Dict[str, Any]
 ) -> bool:
     """
-    Update pattern in ClickHouse + Redis (if not in read-only mode).
+    Update a pattern's frequency (if not in read-only mode).
 
-    Handles updates to both pattern core data (ClickHouse) and metadata (Redis).
+    Only the frequency can be changed, and the node's totals move with it
+    (redis_client.set_pattern_frequency). Emotives and metadata are read-only:
+    KATO accumulates them as it learns, and has no way to change them.
 
     Args:
         kb_id: Knowledge base identifier
@@ -323,36 +333,31 @@ async def update_pattern_hybrid(
     Returns:
         True if updated successfully, False otherwise
 
-    Supported fields:
-    - ClickHouse: pattern_data, length, token_set, token_count
-    - Redis: frequency, emotives, metadata
-
-    Note: ClickHouse updates use ALTER TABLE which can be slow for large tables
+    Raises:
+        ValueError: for any field but frequency, or a frequency below 1
     """
     settings = get_settings()
     if settings.database_read_only:
         logger.warning("Hybrid patterns in read-only mode, update rejected")
         return False
 
+    unsupported = set(updates) - {'frequency'}
+    if unsupported:
+        raise ValueError(f"only the frequency can be changed; {sorted(unsupported)} are read-only "
+                         "(KATO accumulates emotives and metadata as it learns)")
+    if 'frequency' not in updates:
+        raise ValueError("nothing to update")
+    pattern = await clickhouse.get_pattern_by_name(kb_id, pattern_name)
+    if not pattern:
+        return False
     try:
-        # Handle Redis metadata updates
-        if 'frequency' in updates:
-            await redis_client.set_pattern_frequency(kb_id, pattern_name, updates['frequency'])
-
-        if 'emotives' in updates:
-            await redis_client.set_pattern_emotives(kb_id, pattern_name, updates['emotives'])
-
-        if 'metadata' in updates:
-            await redis_client.set_pattern_metadata(kb_id, pattern_name, updates['metadata'])
-
-        # Note: ClickHouse updates intentionally not implemented
-        # ClickHouse ALTER TABLE UPDATE is slow and blocking for large tables
-        # Pattern core data (pattern_data, length, token_count) is immutable by design
-        # Only Redis metadata (frequency, emotives, metadata) can be updated
-        # If pattern data needs to change, delete and recreate the pattern
-
-        logger.info(f"Updated pattern {pattern_name} in hybrid architecture")
-        return True
+        changed = await redis_client.set_pattern_frequency(kb_id, pattern_name, updates['frequency'],
+                                                           pattern['pattern_data'])
+        if changed:
+            logger.info(f"Updated the frequency of {pattern_name} on {kb_id}")
+        return changed
+    except ValueError:
+        raise
     except Exception as e:
         logger.error(f"Failed to update pattern {pattern_name}: {e}")
         return False
@@ -375,20 +380,18 @@ async def delete_pattern_hybrid(kb_id: str, pattern_name: str) -> bool:
         return False
 
     try:
-        # Delete from ClickHouse
-        ch_success = await clickhouse.delete_pattern(kb_id, pattern_name)
-
-        # Delete from Redis
-        redis_success = await redis_client.delete_pattern_metadata(kb_id, pattern_name)
-
-        if ch_success and redis_success:
-            logger.info(f"Deleted pattern {pattern_name} from hybrid architecture")
-            return True
-        else:
-            logger.warning(f"Partial delete for {pattern_name}: CH={ch_success}, Redis={redis_success}")
+        # Through KATO: retire, purge, un-retire (see kato_nodes.erase_patterns).
+        from app.services.kato_nodes import erase_patterns
+        result = await erase_patterns(kb_id, [pattern_name])
+        if result["failed"]:
+            logger.warning(f"KATO did not erase {pattern_name}: {result['failed']}")
             return False
+        logger.info(f"Erased pattern {pattern_name} from {kb_id} through KATO")
+        return True
     except Exception as e:
         logger.error(f"Failed to delete pattern {pattern_name}: {e}")
+        if e.__class__.__name__ == "NodeIdUnknownError":
+            raise
         return False
 
 
@@ -416,17 +419,15 @@ async def bulk_delete_patterns_hybrid(kb_id: str, pattern_names: List[str]) -> D
         return {'clickhouse_deleted': 0, 'redis_keys_deleted': 0, 'total': 0}
 
     try:
-        # Delete from ClickHouse (returns count)
-        ch_deleted = await clickhouse.bulk_delete_patterns(kb_id, pattern_names)
-
-        # Delete from Redis (returns count of keys deleted)
-        redis_deleted = await redis_client.bulk_delete_pattern_metadata(kb_id, pattern_names)
-
-        logger.info(f"Bulk deleted {len(pattern_names)} patterns: CH={ch_deleted}, Redis={redis_deleted} keys")
-
+        # Through KATO: retire, purge, un-retire (see kato_nodes.erase_patterns).
+        from app.services.kato_nodes import erase_patterns
+        result = await erase_patterns(kb_id, pattern_names)
+        logger.info(f"Erased {len(result['purged'])} of {len(pattern_names)} patterns from {kb_id} through KATO")
         return {
-            'clickhouse_deleted': ch_deleted,
-            'redis_keys_deleted': redis_deleted,
+            'clickhouse_deleted': len(result['purged']),
+            'redis_keys_deleted': len(result['purged']),
+            'purged': result['purged'],
+            'failed': result['failed'],
             'total': len(pattern_names)
         }
     except Exception as e:
@@ -483,32 +484,26 @@ async def delete_knowledgebase_hybrid(kb_id: str) -> Dict[str, Any]:
 
     try:
         logger.info(f"Deleting entire knowledgebase: {kb_id}")
+        from app.services.kato_nodes import clear_node
 
-        # Delete all patterns from ClickHouse for this kb_id
-        ch_deleted = await clickhouse.delete_kb_id(kb_id)
-
-        # Delete all Redis keys for this kb_id (patterns, symbols, affinity)
-        redis_deleted = await redis_client.delete_kb_metadata(kb_id)
-
-        # Delete Qdrant vector collection for this kb_id (if it exists)
-        qdrant_collection = f"vectors_{kb_id}"
-        try:
-            qdrant_deleted = await delete_qdrant_collection(qdrant_collection)
-        except Exception as qe:
-            logger.warning(f"Failed to delete Qdrant collection {qdrant_collection}: {qe}")
-            qdrant_deleted = False
+        # KATO's clear-all erases the node's patterns, their metadata and its
+        # retirements in ClickHouse, every Redis key of the node and its event
+        # stream, and its Qdrant collection, and resets its caches and counters.
+        patterns_before = await clickhouse.get_pattern_count(kb_id)
+        await clear_node(kb_id)
 
         # Clear symbol cache so deleted KB doesn't reappear from stale cache
         from app.db.symbol_stats import _symbol_cache
         _symbol_cache.pop(kb_id, None)
 
-        logger.info(f"Deleted knowledgebase {kb_id}: CH={ch_deleted} patterns, Redis={redis_deleted} keys, Qdrant={qdrant_deleted}")
+        logger.info(f"Cleared knowledgebase {kb_id} through KATO ({patterns_before} patterns)")
 
         return {
-            'clickhouse_deleted': ch_deleted,
-            'redis_keys_deleted': redis_deleted,
-            'qdrant_deleted': qdrant_deleted,
-            'kb_id': kb_id
+            'clickhouse_deleted': patterns_before,
+            'redis_keys_deleted': None,
+            'qdrant_deleted': True,
+            'kb_id': kb_id,
+            'via': 'KATO clear-all'
         }
     except Exception as e:
         logger.error(f"Failed to delete knowledgebase {kb_id}: {e}")
@@ -546,8 +541,8 @@ async def health_check_hybrid() -> Dict[str, Any]:
 
         latency = (time.time() - start) * 1000
 
-        # Sample pattern metadata keys for node0_kato
-        sample_keys = await redis_client.list_keys("node0_kato:frequency:*", count=100)
+        # Sample pattern frequency keys of any node
+        sample_keys = await redis_client.list_keys("*:frequency:*", count=100)
 
         status['redis'] = {
             'connected': True,
@@ -566,3 +561,10 @@ async def health_check_hybrid() -> Dict[str, Any]:
         status['status'] = 'offline'
 
     return status
+
+
+async def _metadata_flags(kb_id: str, names: List[str]) -> Dict[str, Dict[str, bool]]:
+    """Whether each pattern has emotives and metadata, from kato.patterns_metadata."""
+    fields = await clickhouse.get_patterns_metadata(kb_id, names)
+    return {name: {'has_emotives': bool(fields.get(name, {}).get('emotives')),
+                   'has_metadata': bool(fields.get(name, {}).get('metadata'))} for name in names}

@@ -20,7 +20,8 @@ The dashboard consists of two main components:
 ## Prerequisites
 
 - Docker and Docker Compose
-- KATO system running (see main KATO repository)
+- KATO 9.0 or later running (see main KATO repository). The dashboard reads KATO 9.0's stores
+  (`kato.retired_patterns`, injective node storage ids) and erases nodes and patterns through its API.
 - Access to KATO's network: `kato_kato-network`
 
 ## Quick Start
@@ -181,6 +182,8 @@ make install-frontend
 ```env
 # KATO API
 KATO_API_URL=http://kato:8000
+# KATO's SERVICE_NAME, the suffix of every node's storage id (kb_id)
+KATO_SERVICE_NAME=kato
 
 # Databases (Read-Only)
 DATABASE_READ_ONLY=true

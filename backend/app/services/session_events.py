@@ -31,7 +31,7 @@ class SessionEventManager:
 
             # Fetch current session count
             count_data = await client.get_session_count()
-            current_count = count_data.get("active_sessions", 0)
+            current_count = count_data.get("active_session_count", 0)   # KATO: {"active_session_count": N}
             current_time = datetime.now()
 
             # Initialize on first check

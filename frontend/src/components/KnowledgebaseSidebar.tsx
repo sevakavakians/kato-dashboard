@@ -109,9 +109,12 @@ export default function KnowledgebaseSidebar({
                   className="flex-1 p-4 pl-0 text-left flex items-center justify-between"
                 >
                   <div className="min-w-0">
-                    <div className="font-medium text-gray-900 dark:text-white truncate">
-                      {kb.kb_id}
+                    <div className="font-medium text-gray-900 dark:text-white truncate" title={kb.kb_id}>
+                      {kb.node_id}
                     </div>
+                    {kb.node_id !== kb.kb_id && (
+                      <div className="text-xs font-mono text-gray-500 dark:text-gray-400 truncate">{kb.kb_id}</div>
+                    )}
                     <div className="flex flex-wrap gap-2 mt-1">
                       {kb.patterns_count > 0 && (
                         <span className="inline-flex items-center px-1.5 py-0.5 rounded text-xs font-medium bg-blue-100 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300">

@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from app.services.kato_api import get_kato_client
 from app.services import analytics
 from app.services.session_manager import get_session_manager
+from app.core.config import get_settings
 from app.services.docker_stats import get_docker_stats_client
 from app.db.qdrant import (
     list_collections,
@@ -45,7 +46,7 @@ async def health_check():
     return {
         "status": "healthy",
         "service": "kato-dashboard",
-        "version": "1.0.0"
+        "version": get_settings().app_version
     }
 
 
@@ -173,13 +174,18 @@ async def get_session_details(session_id: str):
     """
     Get session details
 
-    First tries KATO API, falls back to Redis if not available.
+    KATO's answer (GET /sessions/{id}), with what only its session record in
+    Redis holds: when the session was last used, its STM length and access
+    count. Falls back to the record alone when KATO cannot be reached.
     """
-    # Try KATO API first
     client = get_kato_client()
     result = await client.get_session(session_id)
 
     if 'error' not in result:
+        record = await get_session_manager().get_session_by_id(session_id)
+        if record:
+            for key in ("last_active", "status", "stm_length", "access_count", "ttl_remaining"):
+                result.setdefault(key, record.get(key))
         return result
 
     # Fallback to Redis
@@ -339,7 +345,11 @@ async def list_qdrant_collections():
 async def list_qdrant_processor_collections():
     """List processor-specific Qdrant collections"""
     try:
+        from app.services.kato_nodes import display_name
         collections = await get_processor_collections()
+        for collection in collections:
+            if collection.get("processor_id"):
+                collection["node_id"] = display_name(collection["processor_id"])
         return {
             "collections": collections,
             "total": len(collections)
@@ -1160,20 +1170,21 @@ async def get_pattern_detail(kb_id: str, pattern_name: str):
 @router.put("/databases/patterns/{kb_id}/patterns/{pattern_name}")
 async def update_pattern(kb_id: str, pattern_name: str, request: Dict[str, Any]):
     """
-    Update pattern metadata in hybrid architecture (if not in read-only mode).
+    Update a pattern's frequency (if not in read-only mode).
 
-    Updates are applied to Redis only (frequency, emotives, metadata).
-    ClickHouse pattern data (pattern_data, length, token_count) is immutable.
+    The node's totals (total pattern frequency, its symbols' frequencies and
+    total symbol count) move with it, as that many more or fewer learns would.
+    Pattern data, emotives and metadata are read-only.
 
     Args:
         kb_id: Knowledge base identifier
         pattern_name: Pattern hash/name to update
         request: Dictionary with fields to update
             {
-                "frequency": int (optional),
-                "emotives": {...} (optional),
-                "metadata": {...} (optional)
+                "frequency": int (at least 1)
             }
+
+        Emotives and metadata are read-only.
 
     Returns:
         Updated pattern object with new metadata
@@ -1189,40 +1200,22 @@ async def update_pattern(kb_id: str, pattern_name: str, request: Dict[str, Any])
                 detail=f"Pattern {pattern_name} not found in {kb_id}"
             )
 
-        # Extract updates
-        updates = {}
-        if 'frequency' in request:
-            if not isinstance(request['frequency'], int) or request['frequency'] < 0:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Frequency must be a non-negative integer"
-                )
-            updates['frequency'] = request['frequency']
-
-        if 'emotives' in request:
-            if not isinstance(request['emotives'], dict):
-                raise HTTPException(
-                    status_code=400,
-                    detail="Emotives must be a dictionary"
-                )
-            updates['emotives'] = request['emotives']
-
-        if 'metadata' in request:
-            if not isinstance(request['metadata'], dict):
-                raise HTTPException(
-                    status_code=400,
-                    detail="Metadata must be a dictionary"
-                )
-            updates['metadata'] = request['metadata']
-
-        if not updates:
+        # Only the frequency can change; KATO accumulates emotives and metadata as it learns.
+        read_only = sorted(set(request) & {'emotives', 'metadata'})
+        if read_only:
             raise HTTPException(
                 status_code=400,
-                detail="No valid fields to update (frequency, emotives, metadata)"
+                detail=f"{', '.join(read_only)} cannot be edited: KATO accumulates them as it learns"
+            )
+        frequency = request.get('frequency')
+        if not isinstance(frequency, int) or isinstance(frequency, bool) or frequency < 1:
+            raise HTTPException(
+                status_code=400,
+                detail="frequency must be an integer of at least 1 (to remove a pattern, delete it)"
             )
 
-        # Perform update
-        success = await update_pattern_hybrid(kb_id, pattern_name, updates)
+        # Perform update: the node's totals move with the frequency
+        success = await update_pattern_hybrid(kb_id, pattern_name, {'frequency': frequency})
 
         if not success:
             raise HTTPException(
@@ -1264,7 +1257,7 @@ async def get_pattern_statistics_for_kb(kb_id: str):
 @router.delete("/databases/patterns/{kb_id}/patterns/{pattern_name}")
 async def delete_pattern_from_hybrid(kb_id: str, pattern_name: str):
     """
-    Delete pattern from both ClickHouse + Redis (if not in read-only mode).
+    Erase a pattern through KATO: retire, purge, un-retire (if not in read-only mode).
 
     Args:
         kb_id: Knowledge base identifier
@@ -1275,7 +1268,11 @@ async def delete_pattern_from_hybrid(kb_id: str, pattern_name: str):
     """
     try:
         from app.db.hybrid_patterns import delete_pattern_hybrid
-        success = await delete_pattern_hybrid(kb_id, pattern_name)
+        from app.services.kato_nodes import NodeIdUnknownError
+        try:
+            success = await delete_pattern_hybrid(kb_id, pattern_name)
+        except NodeIdUnknownError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
 
         if not success:
             raise HTTPException(
@@ -1341,9 +1338,10 @@ async def bulk_delete_patterns_from_hybrid(kb_id: str, request: Dict[str, Any]):
 @router.delete("/databases/patterns/{kb_id}")
 async def delete_knowledgebase_from_hybrid(kb_id: str):
     """
-    Delete entire knowledgebase (all patterns) from hybrid architecture (ClickHouse + Redis).
+    Erase an entire knowledgebase through KATO's clear-all.
 
-    This is a DESTRUCTIVE operation that removes ALL patterns for a kb_id.
+    This is a DESTRUCTIVE operation that removes ALL patterns for a kb_id, with
+    their metadata, retirements, Redis keys, event stream and vectors.
 
     Args:
         kb_id: Knowledge base identifier to delete
@@ -1369,7 +1367,7 @@ async def delete_knowledgebase_from_hybrid(kb_id: str):
             "kb_id": kb_id,
             "clickhouse_deleted": result['clickhouse_deleted'],
             "redis_keys_deleted": result['redis_keys_deleted'],
-            "message": f"Knowledgebase {kb_id} deleted successfully ({result['clickhouse_deleted']} patterns, {result['redis_keys_deleted']} Redis keys)"
+            "message": f"Knowledgebase {kb_id} cleared through KATO ({result['clickhouse_deleted']} patterns)"
         }
     except HTTPException:
         raise
@@ -1407,8 +1405,14 @@ async def get_symbol_processors():
     """
     try:
         from app.db.symbol_stats import get_processors_with_symbols
+        from app.services.kato_nodes import display_name
+        processors = await get_processors_with_symbols()
+        for processor in processors:
+            kb_id = processor.get('kb_id') or processor.get('processor_id')
+            if kb_id:
+                processor['node_id'] = display_name(kb_id)
         return {
-            'processors': await get_processors_with_symbols()
+            'processors': processors
         }
     except Exception as e:
         logger.error(f"Failed to get symbol processors: {e}")

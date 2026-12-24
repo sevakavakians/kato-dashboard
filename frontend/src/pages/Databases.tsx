@@ -89,10 +89,9 @@ export default function Knowledgebases() {
           setSelectedKbId(null)
         }
         alert(
-          `Successfully deleted knowledgebase:\n` +
-          `- ${data.clickhouse_deleted} patterns from ClickHouse\n` +
-          `- ${data.redis_keys_deleted} Redis keys\n` +
-          `- Qdrant vectors: ${data.qdrant_deleted ? 'deleted' : 'none found'}`
+          `Knowledgebase cleared through KATO's clear-all:\n` +
+          `- ${data.clickhouse_deleted} patterns, with their metadata and retirements\n` +
+          `- the node's Redis keys, event stream and vectors`
         )
       } catch (_error) {
         // Error alert handled by mutation's onError

@@ -15,14 +15,13 @@ import { apiClient } from '../lib/api'
 
 interface Session {
   session_id: string
-  node_name?: string
-  user_id?: string
+  node_id?: string
   created_at?: string | null
   last_active?: string | null
+  expires_at?: string | null
+  stm_length?: number
   status?: string
   source?: string
-  redis_key?: string
-  session_reference?: string
   [key: string]: any
 }
 
@@ -61,7 +60,7 @@ export default function SessionsBrowser() {
   const cleanupMutation = useMutation({
     mutationFn: () => apiClient.cleanupExpiredSessionKeys(),
     onSuccess: (result) => {
-      alert(`Cleaned up ${result.cleaned_count} expired session keys`)
+      alert(`Removed ${result.cleaned_count} entries left by expired sessions (index entries and node pointers)`)
       queryClient.invalidateQueries({ queryKey: ['sessions'] })
     },
   })
@@ -73,7 +72,7 @@ export default function SessionsBrowser() {
   // Filter sessions based on search term
   const filteredSessions = sessions.filter((session) =>
     session.session_id.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    (session.node_name && session.node_name.toLowerCase().includes(searchTerm.toLowerCase()))
+    (session.node_id && session.node_id.toLowerCase().includes(searchTerm.toLowerCase()))
   )
 
   const handleDelete = async (sessionId: string) => {
@@ -238,13 +237,16 @@ export default function SessionsBrowser() {
                     </button>
                   </th>
                   <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">
-                    Node Name
+                    Node
                   </th>
                   <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">
                     Status
                   </th>
                   <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">
-                    Session Reference
+                    Session ID
+                  </th>
+                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">
+                    Last Active
                   </th>
                   <th className="px-6 py-3 text-right text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">
                     Actions
@@ -268,7 +270,7 @@ export default function SessionsBrowser() {
                     </td>
                     <td className="px-6 py-4 whitespace-nowrap">
                       <code className="text-sm text-blue-600 dark:text-blue-400 font-mono">
-                        {session.node_name || session.session_id}
+                        {session.node_id || 'N/A'}
                       </code>
                     </td>
                     <td className="px-6 py-4 whitespace-nowrap">
@@ -282,8 +284,11 @@ export default function SessionsBrowser() {
                     </td>
                     <td className="px-6 py-4 whitespace-nowrap">
                       <code className="text-xs text-gray-600 dark:text-gray-400 font-mono">
-                        {session.session_reference?.substring(0, 40) || 'N/A'}...
+                        {session.session_id}
                       </code>
+                    </td>
+                    <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-600 dark:text-gray-400">
+                      {session.last_active ? new Date(session.last_active).toLocaleString() : 'N/A'}
                     </td>
                     <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
                       <div className="flex items-center justify-end gap-2">

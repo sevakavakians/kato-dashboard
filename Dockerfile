@@ -63,6 +63,7 @@ ARG CACHE_BUST=1
 LABEL org.opencontainers.image.title="KATO Dashboard"
 LABEL org.opencontainers.image.description="Comprehensive web-based monitoring and management system for the KATO AI platform"
 LABEL org.opencontainers.image.version="${VERSION}"
+ENV APP_VERSION="${VERSION}"
 LABEL org.opencontainers.image.revision="${GIT_COMMIT}"
 LABEL org.opencontainers.image.created="${BUILD_DATE}"
 LABEL org.opencontainers.image.vendor="Sevak Avakians"
