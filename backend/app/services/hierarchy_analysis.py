@@ -15,12 +15,21 @@ This creates the abstraction hierarchy:
 """
 
 import logging
+
+from app.services.kato_nodes import display_name, kb_id_for, node_id_for
 from typing import Dict, List, Any, Set, Tuple, Optional
 from app.db import clickhouse, redis_client
 from app.db.symbol_stats import get_all_symbols
 
 logger = logging.getLogger("kato_dashboard.services.hierarchy_analysis")
 
+
+
+def _level_of(kb_id: str) -> Optional[int]:
+    """N for a kb_id whose node id is node{N}, else None."""
+    import re
+    match = re.fullmatch(r"node(\d+)", node_id_for(kb_id) or "")
+    return int(match.group(1)) if match else None
 
 async def compute_hierarchy_graph() -> Dict[str, Any]:
     """
@@ -84,16 +93,10 @@ async def compute_hierarchy_graph() -> Dict[str, Any]:
             }
 
         # Sort processors by hierarchy level (node0, node1, node2, node3)
-        # Assume naming convention: node{N}_*
+        # Naming convention: a node id node{N} (its kb_id adds KATO's service name)
         def extract_level(kb_id: str) -> int:
-            """Extract hierarchy level from kb_id like 'node0_kato'"""
-            try:
-                if kb_id.startswith('node'):
-                    level_str = kb_id.split('_')[0].replace('node', '')
-                    return int(level_str)
-                return 999  # Unknown level, sort to end
-            except (ValueError, IndexError):
-                return 999
+            """The hierarchy level of a kb_id whose node id is node{N}; 999 for any other."""
+            return _level_of(kb_id) if _level_of(kb_id) is not None else 999
 
         sorted_processors = sorted(processors, key=lambda p: extract_level(p['kb_id']))
 
@@ -114,7 +117,7 @@ async def compute_hierarchy_graph() -> Dict[str, Any]:
                 'id': kb_id,
                 'level': level,
                 'pattern_count': proc['patterns_count'],
-                'label': f"{kb_id.split('_')[0]} ({level_labels.get(level, 'Level ' + str(level))})",
+                'label': f"{display_name(kb_id)} ({level_labels.get(level, 'Level ' + str(level))})",
                 'details': {
                     'avg_length': proc.get('statistics', {}).get('avg_length'),
                     'total_patterns': proc['patterns_count']
@@ -440,13 +443,9 @@ def get_parent_kb(kb_id: str) -> Optional[str]:
     Returns:
         Parent KB like 'node0_kato' or 'node1_kato', or None if no parent
     """
-    try:
-        if kb_id.startswith('node'):
-            level = int(kb_id.split('_')[0].replace('node', ''))
-            if level > 0:
-                return f"node{level-1}_kato"
-    except (ValueError, IndexError):
-        pass
+    level = _level_of(kb_id)
+    if level is not None and level > 0:
+        return kb_id_for(f"node{level - 1}")
     return None
 
 
@@ -460,14 +459,10 @@ def get_child_kb(kb_id: str) -> Optional[str]:
     Returns:
         Child KB like 'node1_kato' or 'node2_kato', or None if no child
     """
-    try:
-        if kb_id.startswith('node'):
-            level = int(kb_id.split('_')[0].replace('node', ''))
-            # Assume max level is 3 (node0, node1, node2, node3)
-            if level < 3:
-                return f"node{level+1}_kato"
-    except (ValueError, IndexError):
-        pass
+    level = _level_of(kb_id)
+    # Assume max level is 3 (node0, node1, node2, node3)
+    if level is not None and level < 3:
+        return kb_id_for(f"node{level + 1}")
     return None
 
 

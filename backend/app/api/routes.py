@@ -344,7 +344,11 @@ async def list_qdrant_collections():
 async def list_qdrant_processor_collections():
     """List processor-specific Qdrant collections"""
     try:
+        from app.services.kato_nodes import display_name
         collections = await get_processor_collections()
+        for collection in collections:
+            if collection.get("processor_id"):
+                collection["node_id"] = display_name(collection["processor_id"])
         return {
             "collections": collections,
             "total": len(collections)
@@ -1400,8 +1404,14 @@ async def get_symbol_processors():
     """
     try:
         from app.db.symbol_stats import get_processors_with_symbols
+        from app.services.kato_nodes import display_name
+        processors = await get_processors_with_symbols()
+        for processor in processors:
+            kb_id = processor.get('kb_id') or processor.get('processor_id')
+            if kb_id:
+                processor['node_id'] = display_name(kb_id)
         return {
-            'processors': await get_processors_with_symbols()
+            'processors': processors
         }
     except Exception as e:
         logger.error(f"Failed to get symbol processors: {e}")

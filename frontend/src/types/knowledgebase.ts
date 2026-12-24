@@ -46,6 +46,7 @@ export interface RedisKeyInfo {
 
 export interface UnifiedKB {
   kb_id: string
+  node_id: string
   patterns_count: number
   symbols_count: number
   vectors_count: number

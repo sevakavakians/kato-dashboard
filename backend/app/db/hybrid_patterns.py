@@ -11,6 +11,7 @@ import logging
 from typing import Optional, List, Dict, Any
 from app.db import clickhouse, redis_client
 from app.core.config import get_settings
+from app.services.kato_nodes import display_name
 
 logger = logging.getLogger("kato_dashboard.db.hybrid_patterns")
 
@@ -294,6 +295,7 @@ async def get_processors_hybrid() -> List[Dict[str, Any]]:
             processors.append({
                 'processor_id': kb_id,
                 'kb_id': kb_id,
+                'node_id': display_name(kb_id),
                 'patterns_count': count,
                 'statistics': stats
             })
@@ -539,8 +541,8 @@ async def health_check_hybrid() -> Dict[str, Any]:
 
         latency = (time.time() - start) * 1000
 
-        # Sample pattern metadata keys for node0_kato
-        sample_keys = await redis_client.list_keys("node0_kato:frequency:*", count=100)
+        # Sample pattern frequency keys of any node
+        sample_keys = await redis_client.list_keys("*:frequency:*", count=100)
 
         status['redis'] = {
             'connected': True,

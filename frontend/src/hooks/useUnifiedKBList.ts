@@ -31,6 +31,7 @@ export function useUnifiedKBList() {
       const kbId = p.kb_id || p.processor_id
       kbMap.set(kbId, {
         kb_id: kbId,
+        node_id: p.node_id || kbId,
         patterns_count: p.patterns_count || 0,
         symbols_count: 0,
         vectors_count: 0,
@@ -48,6 +49,7 @@ export function useUnifiedKBList() {
       } else {
         kbMap.set(kbId, {
           kb_id: kbId,
+          node_id: s.node_id || kbId,
           patterns_count: 0,
           symbols_count: s.symbols_count || 0,
           vectors_count: 0,
@@ -70,6 +72,7 @@ export function useUnifiedKBList() {
       } else {
         kbMap.set(kbId, {
           kb_id: kbId,
+          node_id: c.node_id || kbId,
           patterns_count: 0,
           symbols_count: 0,
           vectors_count: c.vectors_count || 0,

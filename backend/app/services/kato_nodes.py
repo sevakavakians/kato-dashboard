@@ -75,6 +75,22 @@ def decode_id_component(encoded: str) -> str:
     return "".join(out)
 
 
+KB_ID_MAX_LENGTH = 60
+
+
+def kb_id_for(node_id: str) -> str:
+    """The kb_id KATO stores a node under (a copy of KATO's build_kb_id)."""
+    import hashlib
+
+    base = encode_id_component(get_settings().kato_service_name)
+    full = f"{encode_id_component(node_id)}_{base}"
+    if len(full) <= KB_ID_MAX_LENGTH:
+        return full
+    keep = KB_ID_MAX_LENGTH - len(base) - len(_HASH_MARKER) - 16 - 1
+    digest = hashlib.sha256(full.encode("utf-8")).hexdigest()[:16]
+    return f"{encode_id_component(node_id)[:keep]}{_HASH_MARKER}{digest}_{base}"
+
+
 def node_id_for(kb_id: str) -> Optional[str]:
     """The node id a kb_id stands for, or None when it cannot be known.
 

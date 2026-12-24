@@ -315,7 +315,8 @@ async def get_pattern_count(kb_id: str, search: Optional[str] = None) -> int:
         search_clause = "AND name ILIKE %(search)s"
         params['search'] = f"%{search}%"
 
-    query = f"SELECT COUNT(*) FROM kato.patterns_data WHERE kb_id = %(kb_id)s {search_clause}"
+    # A pattern can have more than one row until ClickHouse merges them; KATO counts names (uniqExact).
+    query = f"SELECT uniqExact(name) FROM kato.patterns_data WHERE kb_id = %(kb_id)s {search_clause}"
     result = client.query(query, parameters=params)
 
     return result.result_rows[0][0]
@@ -340,7 +341,7 @@ async def get_pattern_statistics(kb_id: str) -> Dict[str, Any]:
 
     query = """
     SELECT
-        COUNT(*) as total,
+        uniqExact(name) as total,
         AVG(length) as avg_length,
         MIN(length) as min_length,
         MAX(length) as max_length,
@@ -384,7 +385,7 @@ async def health_check() -> Dict[str, Any]:
         start = time.time()
 
         client = await get_clickhouse_client()
-        total_patterns = client.command('SELECT COUNT(*) FROM kato.patterns_data')
+        total_patterns = client.command('SELECT uniqExact(kb_id, name) FROM kato.patterns_data')
 
         latency = (time.time() - start) * 1000
 

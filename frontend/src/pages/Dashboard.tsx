@@ -107,13 +107,17 @@ export default function Dashboard() {
           color="blue"
         />
         <StatCard
-          title="Total Requests"
+          title={`Total Requests (all workers${
+            metrics?.counters_since ? `, since ${new Date(metrics.counters_since * 1000).toLocaleDateString()}` : ''
+          })`}
           value={formatNumber(metrics?.performance?.total_requests || 0)}
           icon={Activity}
           color="green"
         />
         <StatCard
-          title="Error Rate"
+          title={`Error Rate (last ${Math.round((metrics?.performance?.error_rate_window_seconds || 300) / 60)} min; all time ${formatPercentage(
+            (metrics?.performance?.error_rate_total || 0) * 100
+          )})`}
           value={formatPercentage(
             (metrics?.performance?.error_rate || 0) * 100
           )}
@@ -123,7 +127,7 @@ export default function Dashboard() {
           }
         />
         <StatCard
-          title="Total Processors"
+          title={`Total Processors (${metrics?.workers?.live || 1} workers)`}
           value={formatNumber(metrics?.processor_manager?.total_processors || 0)}
           icon={Database}
           color="purple"
@@ -293,7 +297,9 @@ export default function Dashboard() {
               <p className="text-2xl font-bold text-gray-900 dark:text-white mt-2">
                 {formatNumber(metrics?.processor_manager?.total_processors || 0)}
               </p>
-              <p className="text-xs text-gray-500 mt-1">Active in memory</p>
+              <p className="text-xs text-gray-500 mt-1">
+                Active in memory, summed over {metrics?.workers?.live || 1} workers (a node counts once per worker)
+              </p>
             </div>
 
             {/* Max Processors */}
@@ -304,7 +310,9 @@ export default function Dashboard() {
               <p className="text-2xl font-bold text-gray-900 dark:text-white mt-2">
                 {formatNumber(metrics?.processor_manager?.max_processors || 0)}
               </p>
-              <p className="text-xs text-gray-500 mt-1">Maximum allowed</p>
+              <p className="text-xs text-gray-500 mt-1">
+                Maximum allowed, summed over {metrics?.workers?.live || 1} workers
+              </p>
             </div>
 
             {/* Eviction TTL */}
@@ -347,7 +355,7 @@ export default function Dashboard() {
               </div>
               <div>
                 <p className="text-sm text-gray-600 dark:text-gray-400">
-                  Sessions Created
+                  Sessions Created (all workers, since counters started)
                 </p>
                 <p className="text-lg font-semibold text-gray-900 dark:text-white">
                   {formatNumber(analytics.sessions?.total_created || 0)}
